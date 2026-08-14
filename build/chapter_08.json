@@ -1,0 +1,308 @@
+{
+  "id": "eventdriven",
+  "num": 8,
+  "title": "事件驅動篇：為什麼等待不佔 CPU",
+  "subtitle": "等待不是「一直看」，而是「被叫醒」：徹底拆解 Blocked 背後的內部機制",
+  "blocks": [
+    {
+      "type": "h3",
+      "text": "先想一個問題：等待的時候，CPU 在幹嘛？"
+    },
+    {
+      "type": "p",
+      "text": "前面幾章我們一直說「Task 呼叫 `xQueueReceive()` 沒資料就會**等待**」。但「等待」這兩個字其實藏著本書最重要的祕密：這個 Task 在等的時候，**CPU 連它的一行程式碼都不會執行**，佔用率是 0%。很多初學者（甚至不少工程師）以為等待是「Task 每隔一小段時間醒來偷看一眼」——完全錯誤。這一章我們要把引擎蓋掀開，看清楚 FreeRTOS 到底怎麼做到「等待不佔 CPU」。"
+    },
+    {
+      "type": "analogy",
+      "title": "📳 類比：美食街的取餐震動呼叫器",
+      "text": "你在美食街點了一碗牛肉麵。**輪詢**的做法是：你每 3 秒衝到櫃檯問一次「好了沒？好了沒？」——你自己累得半死，還把櫃檯堵住，後面排隊的人（其他 Task）全部動彈不得。**事件驅動**的做法是：店家給你一個震動呼叫器，你拿著它回座位滑手機、甚至睡覺（Blocked），完全不用管櫃檯。麵好了，是「店家」按下按鈕讓呼叫器震動（`xQueueSend` 喚醒你）——注意，主動方是店家，不是你。你在等待期間對櫃檯造成的負擔：0。"
+    },
+    {
+      "type": "h3",
+      "text": "輪詢寫法：CPU 佔用 100% 的災難"
+    },
+    {
+      "type": "code",
+      "variant": "bad",
+      "title": "❌ 錯誤：輪詢（Polling）——CPU 被燒好玩的",
+      "code": "/* 全域佇列：最多可放 5 筆 int32_t 資料 */\nQueueHandle_t xQueue;\n\nvoid receive_task(void *pvParameters)\n{\n    int32_t data;\n\n    while (1) {\n        /* 不停地問：「有資料了嗎？」                */\n        /* 168MHz 的 CPU 一秒可以問上百萬次           */\n        if (uxQueueMessagesWaiting(xQueue) > 0) {\n            xQueueReceive(xQueue, &data, 0);\n            printf(\"收到資料：%ld\\n\", data);\n        }\n        /* 沒資料也不休息，立刻回到迴圈頂端再問一次 */\n    }\n}"
+    },
+    {
+      "type": "p",
+      "text": "這段程式「功能上」是對的——資料來了它確實收得到。但它是一場災難：`receive_task` 永遠處於 **Ready/Running** 狀態，CPU 佔用率 **100%**。假設它的優先權是 2，那所有優先權 0 和 1 的 Task **一行程式碼都執行不到**（這叫**餓死 starvation**），連 Idle Task 都沒機會跑，系統無法進省電模式，電池供電的裝置可能從 30 天續航掉到 8 小時。而資料可能一小時才來一筆——為了那一筆資料，CPU 白白空問了幾十億次。"
+    },
+    {
+      "type": "h3",
+      "text": "事件驅動寫法：等待期間 CPU 佔用 0%"
+    },
+    {
+      "type": "code",
+      "variant": "good",
+      "title": "✅ 正確：事件驅動——沒資料就把 CPU 讓出去",
+      "code": "QueueHandle_t xQueue;\n\nvoid receive_task(void *pvParameters)\n{\n    int32_t data;\n\n    while (1) {\n        /* portMAX_DELAY：無限期等待，等到有資料為止   */\n        /* 佇列空 → 這一行「卡住」，Task 進 Blocked    */\n        /* Blocked 期間，CPU 對這個 Task 的佔用：0%    */\n        if (xQueueReceive(xQueue, &data,\n                          portMAX_DELAY) == pdPASS) {\n            printf(\"收到資料：%ld\\n\", data);\n        }\n    }\n}"
+    },
+    {
+      "type": "p",
+      "text": "只改了一個地方：把「先問再拿」改成「直接拿，拿不到就等」，第三個參數給 `portMAX_DELAY`（無限期等待）。佇列是空的時候，`xQueueReceive()` **不會返回**——Task 在這一行進入 **Blocked** 狀態，CPU 立刻轉頭去執行別的 Ready Task。資料一到，它會被喚醒、從這一行**繼續往下執行**，看起來就像那行程式「卡住又解卡」。低優先權 Task 不再餓死、CPU 可以休息、而且反應反而**更快**——資料一到立刻喚醒，不用等下一輪輪詢。"
+    },
+    {
+      "type": "compare",
+      "title": "輪詢 vs 事件驅動：全面對決",
+      "headers": ["比較項目", "輪詢（Polling）", "事件驅動（Event-Driven）"],
+      "rows": [
+        ["等待時 CPU 佔用", "100%（不停地問）", "0%（Blocked，一行都不執行）"],
+        ["低優先權 Task", "被餓死，永遠輪不到", "正常執行"],
+        ["反應延遲", "取決於輪詢間隔", "資料一到立刻喚醒（可搶佔）"],
+        ["耗電", "CPU 全速空轉，耗電高", "可進省電模式，耗電低"],
+        ["等待的主動方", "Task 自己一直檢查", "「別人」來喚醒（send 方或 Tick 中斷）"]
+      ]
+    },
+    {
+      "type": "h3",
+      "text": "內部機制五步驟：Blocked 的那一瞬間發生了什麼"
+    },
+    {
+      "type": "p",
+      "text": "「不佔 CPU」不是魔法，是**資料結構的操作**。FreeRTOS 的排程器維護著一份 **Ready 列表**（準備好可以執行的 Task），每個佇列自己也有一份**等待列表**（在等這個佇列的 Task）。當 `xQueueReceive()` 發現佇列是空的，內部依序做這五件事："
+    },
+    {
+      "type": "list",
+      "items": [
+        "步驟 1：發現佇列無資料 → 把自己（目前的 Task）從 Ready 列表**移除**，掛進**這個佇列專屬的等待列表**，狀態標記為 Blocked。",
+        "步驟 2：觸發一次排程 → 排程器從 Ready 列表挑優先權最高的 Task，CPU 切過去執行它（都沒有就執行 Idle Task）。",
+        "步驟 3：從此 CPU **完全不看**這個 Blocked Task——排程器挑人時只掃 Ready 列表，Blocked Task 根本不在候選名單裡。",
+        "步驟 4：某天別的 Task 呼叫 `xQueueSend()`——**Send 函式內部**會檢查「這個佇列的等待列表有人嗎？」→ 有！→ 把它從等待列表移回 **Ready 列表**。",
+        "步驟 5：如果被喚醒的 Task 優先權**比現在正在執行的還高** → 立刻觸發 context switch，它馬上搶佔 CPU 開始執行。"
+      ]
+    },
+    {
+      "type": "diagram",
+      "title": "兩份列表：CPU 只看得見 Ready 列表",
+      "text": "高位址 0x20020000\n+----------------------------------+\n| xQueue 佇列本體 @ 0x20001A40     |\n|   ↓ 佇列專屬的等待列表           |\n|   [receive_task]                 |\n|     state       = BLOCKED        |\n|     wait_object = 0x20001A40     |\n|   （CPU 完全不會執行這裡的人）   |\n+----------------------------------+\n| 排程器的 Ready 列表              |\n|   [send_task] → [Idle Task]      |\n|   （CPU 只從這裡挑人執行）       |\n+----------------------------------+\n低位址 0x20000000"
+    },
+    {
+      "type": "diagram",
+      "title": "狀態轉換圖：注意箭頭的方向和「誰」推的",
+      "text": "        xQueueReceive 發現佇列空\n Running ─────────────────────────→ Blocked\n    ↑                                  │\n    │ 排程器從 Ready                   │ 別人呼叫\n    │ 列表挑中它                       │ xQueueSend，\n    │                                  │ 在 Send 內部\n    │                                  │ 把它搬回 Ready\n  Ready ←──────────────────────────────┘\n\n重點：Blocked → Ready 這一步是「別人」做的，\n      不是 Blocked Task 自己醒來做的！"
+    },
+    {
+      "type": "h3",
+      "text": "用 struct 看穿魔法：FreeRTOS 內部怎麼記錄"
+    },
+    {
+      "type": "p",
+      "text": "真正的 FreeRTOS 用一個叫 **TCB**（Task Control Block）的結構記錄每個 Task 的狀態。我們用一個簡化版重現它的精髓——看懂這 60 行，你就看懂了整個事件驅動機制："
+    },
+    {
+      "type": "code",
+      "variant": "neutral",
+      "title": "FreeRTOS 內部機制（簡化重現版）",
+      "code": "/* 每個 Task 現在處於什麼狀態 */\ntypedef enum { READY = 0, BLOCKED = 1, RUNNING = 2 } TaskState;\n\n/* Blocked 的 Task「在等什麼」 */\ntypedef enum {\n    WAITING_FOR_QUEUE     = 1,  /* 在等某個佇列有資料      */\n    WAITING_FOR_SEMAPHORE = 2,  /* 在等某個號誌被 give     */\n    WAITING_FOR_TIME      = 3   /* 在等時間到（vTaskDelay）*/\n} WaitingType;\n\ntypedef struct {\n    char        name[20];     /* Task 名稱                 */\n    TaskState   state;        /* 現在的狀態                */\n    WaitingType wait_type;    /* Blocked 時：在等什麼      */\n    void       *wait_object;  /* 在等哪個物件（如哪個佇列）*/\n    uint32_t    wake_time;    /* 等時間：第幾個 tick 該醒  */\n} Task;\n\nTask tasks[3] = {\n    /* receive_task 在等位於 0x20001A40 的佇列    */\n    { \"receive_task\", BLOCKED, WAITING_FOR_QUEUE,\n      (void *)0x20001A40, 0 },\n    /* send_task 在等時間：第 1000 個 tick 才醒   */\n    { \"send_task\",    BLOCKED, WAITING_FOR_TIME,\n      NULL, 1000 },\n    /* Idle Task 永遠 Ready，隨時可以墊檔         */\n    { \"idle_task\",    READY,   0, NULL, 0 },\n};\n\nuint32_t tick_count = 0;   /* 系統開機以來的 tick 數 */\n\n/* 迷你排程器：挑下一個要執行的 Task */\nTask *pick_next_task(void)\n{\n    for (int i = 0; i < 3; i++) {\n        switch (tasks[i].state) {\n        case READY:\n            return &tasks[i]; /* 找到 Ready 的就選它    */\n        case BLOCKED:\n            break;            /* 直接跳過！連看都不看   */\n        case RUNNING:\n            break;\n        }\n    }\n    return &tasks[2];         /* 都沒人 → 執行 Idle Task */\n}\n\n/* Tick 中斷：每 1ms 被硬體計時器觸發一次 */\nvoid tick_interrupt(void)\n{\n    tick_count++;\n    for (int i = 0; i < 3; i++) {\n        if (tasks[i].state == BLOCKED &&\n            tasks[i].wait_type == WAITING_FOR_TIME &&\n            tick_count >= tasks[i].wake_time) {\n            tasks[i].state = READY; /* 時間到→搬回 Ready */\n        }\n    }\n}"
+    },
+    {
+      "type": "p",
+      "text": "注意 `pick_next_task()` 裡的 `switch`：遇到 `BLOCKED` 就 `break` 跳過——**這就是「不佔 CPU」的全部真相**。Blocked Task 不是「被執行得很慢」，而是**根本不在候選名單裡**，排程器連正眼都不瞧它一眼。`wait_object` 欄位記著它在等哪個物件（例如 `0x20001A40` 這個佇列），所以當有人對那個佇列 `xQueueSend()` 時，系統才知道該叫醒誰。"
+    },
+    {
+      "type": "h3",
+      "text": "Tick 中斷：整個系統的心跳"
+    },
+    {
+      "type": "p",
+      "text": "那 `vTaskDelay(1000)` 呢？沒有人會對它 `xQueueSend()`，它靠誰醒來？答案是 **Tick 中斷**。FreeRTOS 設定一個硬體計時器，以 `configTICK_RATE_HZ`（常見設 1000，即每 **1ms**）的頻率產生中斷。每次中斷，排程器的程式碼（就是上面那個 `tick_interrupt()`）會把 `tick_count` 加 1，然後掃一遍：「有沒有 Blocked Task 的 `wake_time` 到了？」到了就搬回 Ready 列表。**請特別注意：做這個檢查的是排程器（在中斷裡執行），不是 Task 自己醒來看時鐘**——Task 從頭到尾都是 Blocked，一行程式碼都沒跑。"
+    },
+    {
+      "type": "analogy",
+      "title": "🏥 類比：醫院的護理站巡房",
+      "text": "病房裡的病人（Blocked Task）睡覺時不會每分鐘自己爬起來看牆上的鐘「該吃藥了嗎？」。是**護理站的護理師**（Tick 中斷裡的排程器）每小時巡一次房，翻一遍藥單（掃描 `wake_time`），發現「301 房 10:00 該吃藥」才去叫醒那位病人。病人自始至終都在睡，叫醒他的是**別人**。`vTaskDelay(1000)` 就是在藥單上登記「1000ms 後叫我」，然後放心睡死。"
+    },
+    {
+      "type": "warn",
+      "title": "⚠️ 常見陷阱：以為 Blocked Task 會「定期醒來檢查條件」",
+      "text": "這是本章最重要的觀念糾錯：Blocked Task **絕對不會**自己醒來檢查任何東西。它不在 Ready 列表，CPU 根本不會執行它的任何一行程式碼——連「檢查條件」這個動作本身都不存在。喚醒它的永遠是「別人」：等佇列 → 是呼叫 `xQueueSend()` 的那個 Task（在 Send 函式內部順手把它搬回 Ready）；等時間 → 是 Tick 中斷裡的排程器程式碼。搞懂「主動方是誰」，你就真正搞懂了 RTOS。"
+    },
+    {
+      "type": "h3",
+      "text": "本章重頭戲：一條完整的時間線"
+    },
+    {
+      "type": "p",
+      "text": "現在把所有零件組起來。場景：`receive_task`（優先權 2）等佇列資料，`send_task`（優先權 1）每 1000ms 送一筆資料。Tick 週期 1ms。盯著每一行的**狀態轉換**和**主動方是誰**："
+    },
+    {
+      "type": "timeline",
+      "title": "從 Blocked 到被喚醒：完整生命週期（Tick = 1ms）",
+      "rows": [
+        { "t": "0ms", "event": "receive_task Running：呼叫 xQueueReceive(xQueue, &d, portMAX_DELAY)" },
+        { "t": "0ms", "event": "佇列是空的 → receive_task 從 Ready 列表移除、掛進 xQueue 的等待列表：Running → Blocked" },
+        { "t": "0ms", "event": "觸發排程 → 排程器挑 Ready 列表裡的 send_task：Ready → Running" },
+        { "t": "0ms", "event": "send_task 呼叫 vTaskDelay(1000)：登記 wake_time = 1000 → Running → Blocked" },
+        { "t": "0~999ms", "event": "兩個 Task 都 Blocked → Idle Task Running，CPU 空轉墊檔（可趁機進省電模式）。這 1000ms 內 receive_task 被執行的行數：0 行" },
+        { "t": "1000ms", "event": "Tick 中斷：排程器掃描發現 send_task 的 wake_time(1000) 到了 → Blocked → Ready → Running" },
+        { "t": "1000ms", "event": "send_task 呼叫 xQueueSend(xQueue, &d, 0)：資料寫入佇列" },
+        { "t": "1000ms", "event": "xQueueSend 內部檢查 xQueue 的等待列表 → 發現 receive_task 在等！→ 把它搬回 Ready 列表：Blocked → Ready" },
+        { "t": "1000ms", "event": "xQueueSend 內部發現 receive_task 優先權較高 → 立刻觸發 context switch：Ready → Running → xQueueReceive 返回 pdPASS → printf(\"收到資料\")" }
+      ]
+    },
+    {
+      "type": "p",
+      "text": "看清楚了嗎？`receive_task` 在 0ms 到 1000ms 這段時間**完全靜止**——不是跑得慢，是 0 行程式碼被執行。喚醒它的兩隻手都是「別人」：`send_task` 靠 **Tick 中斷**在 1000ms 被喚醒，`receive_task` 靠 **xQueueSend 內部的程式碼**被喚醒。整個系統裡沒有任何一個角色在「輪詢」。"
+    },
+    {
+      "type": "warn",
+      "title": "⚠️ 常見陷阱：timeout 填 0，事件驅動瞬間退化成輪詢",
+      "text": "`xQueueReceive(xQueue, &data, 0)` 的第三個參數 0 代表「完全不等」——沒資料就**立刻返回 pdFAIL**，Task 根本不會進 Blocked。如果你把它包在 `while(1)` 裡，恭喜你：又寫出了 CPU 100% 的輪詢，跟用 `uxQueueMessagesWaiting()` 一樣糟。要事件驅動，timeout 必須給 `portMAX_DELAY`（無限等）或一個合理的 tick 數（例如 `pdMS_TO_TICKS(100)`，最多等 100ms）。"
+    },
+    {
+      "type": "tip",
+      "title": "💡 記住",
+      "text": "一句話總結本章：**等待 = 從 Ready 列表消失 + 等著被別人搬回來**。Blocked Task 佔用的 CPU 是 0%，因為排程器挑人時只看 Ready 列表；喚醒它的是 `xQueueSend` 的呼叫者或 Tick 中斷，永遠不是它自己。以後看到 `portMAX_DELAY` 就想起美食街的震動呼叫器——拿著它去睡覺，麵好了店家會叫你。"
+    },
+    {
+      "type": "interview",
+      "q": "FreeRTOS 的 Task 呼叫 xQueueReceive 等資料時，為什麼完全不佔 CPU？",
+      "a": "因為等待是用「移出 Ready 列表」實現的，不是用迴圈檢查。當 xQueueReceive 發現佇列是空的，它會在函式內部把目前的 Task 從 Ready 列表移除、掛進該佇列專屬的等待列表，狀態改為 Blocked，然後觸發排程讓 CPU 去執行別的 Task。排程器挑選下一個 Task 時只掃描 Ready 列表，所以 Blocked Task 一行程式碼都不會被執行，CPU 佔用是零。喚醒它的是別人：當另一個 Task 呼叫 xQueueSend 時，Send 函式內部會檢查這個佇列的等待列表，發現有人在等就把它搬回 Ready 列表；如果它的優先權比目前執行中的 Task 高，還會立刻觸發 context switch 搶佔執行。至於 vTaskDelay 這種等時間的，則是由每 1ms 一次的 Tick 中斷裡的排程器程式碼檢查 wake_time 到了沒、到了才搬回 Ready——同樣不是 Task 自己醒來看時鐘。"
+    }
+  ],
+  "questions": [
+    {
+      "q": "receive_task 呼叫 `xQueueReceive(xQueue, &data, portMAX_DELAY)` 時佇列剛好是空的，接下來會發生什麼事？",
+      "options": [
+        "Task 在原地用迴圈不停檢查佇列，CPU 佔用 100%",
+        "Task 進入 Blocked，直到有人往佇列送資料才被喚醒",
+        "函式立刻返回 pdFAIL，Task 不等待、繼續往下執行",
+        "整個系統暫停，所有 Task 一起停下來等這筆資料到齊"
+      ],
+      "answer": 1,
+      "explain": "`portMAX_DELAY` 代表**無限期等待**：佇列空時，`xQueueReceive()` 內部會把 Task 從 Ready 列表移除、掛進佇列的等待列表，狀態變 **Blocked**，然後 CPU 切去執行別的 Task——所以佔用是 0%，不是選項 A 說的 100% 輪詢。選項 C 描述的是 timeout 填 **0** 的行為（完全不等、立刻返回），跟 `portMAX_DELAY` 正好相反。選項 D 完全誤解了：只有這一個 Task 在等，其他 Ready Task（包含 Idle Task）照常執行，系統一秒都沒停。"
+    },
+    {
+      "q": "以下程式碼功能上收得到資料，但它有一個嚴重問題。最大的問題是什麼？",
+      "code": "void receive_task(void *pvParameters)  /* 優先權 2 */\n{\n    int32_t data;\n    while (1) {\n        if (uxQueueMessagesWaiting(xQueue) > 0) {\n            xQueueReceive(xQueue, &data, 0);\n            printf(\"收到：%ld\\n\", data);\n        }\n    }\n}",
+      "options": [
+        "Task 永遠處於 Ready/Running，CPU 佔用 100%，優先權 0 和 1 的 Task 全部餓死",
+        "uxQueueMessagesWaiting() 和 xQueueReceive() 之間資料可能被偷走，會漏收資料",
+        "printf 不能在 Task 裡使用，會當機",
+        "timeout 填 0 會造成編譯錯誤"
+      ],
+      "answer": 0,
+      "explain": "這是標準的**輪詢**寫法：沒資料時它不進 Blocked，而是立刻回到迴圈頂端再問一次，168MHz 的 CPU 一秒可以空問上百萬次，佔用率 100%。因為它優先權 2 又永遠 Ready，排程器永遠輪不到優先權 0 和 1 的 Task——它們被**餓死**，連 Idle Task 都跑不了，系統無法省電。選項 B 在「只有一個接收者」的場景不成立，且就算多個接收者，那也不是這段程式**最大**的問題；選項 C 錯誤，`printf` 只要堆疊夠大就能用；選項 D 錯誤，timeout 為 0 是完全合法的參數，意思是「不等」。正確寫法是直接 `xQueueReceive(xQueue, &data, portMAX_DELAY)`，沒資料就 Blocked，CPU 佔用降到 0%。"
+    },
+    {
+      "q": "觀念題（本章核心）：Task 因為等佇列而進入 Blocked 之後，它會不會「每隔一小段時間醒來，檢查一下佇列有沒有資料」？",
+      "options": [
+        "會。每個 Tick（1ms）它都會短暫醒來檢查一次條件",
+        "會。排程器每隔幾個 tick 就分一點 CPU 時間讓它看一眼佇列",
+        "不會。CPU 一行都不執行它，是 send 方把它搬回 Ready",
+        "不一定，優先權高的 Blocked Task 才有權定期檢查"
+      ],
+      "answer": 2,
+      "explain": "這是最多人搞錯的觀念：Blocked Task **完全靜止**，因為排程器挑人時只掃 Ready 列表，Blocked Task 根本不在候選名單，連「檢查條件」這個動作都不存在——0 行程式碼被執行。喚醒它的永遠是「別人」：`xQueueSend()` 內部會檢查該佇列的等待列表，發現有人在等就把它 Blocked → Ready。選項 A 和 B 描述的其實是變相輪詢，如果真是那樣，系統裡有 50 個 Blocked Task 時每個 tick 都要白跑 50 次檢查，事件驅動就沒有意義了。選項 D 更是無中生有——Blocked 就是 Blocked，跟優先權無關，優先權只影響它**回到 Ready 之後**多快搶到 CPU。",
+      "explainDiagram": "排程器挑人時的視野：\n  Ready 列表：[send_task] → [Idle]   ← 只看這裡\n  xQueue 等待列表：[receive_task]    ← 看不見！"
+    },
+    {
+      "q": "receive_task 因等待 xQueue 而 Blocked。後來它回到了 Ready 列表——是「誰」執行了「把它搬回 Ready」這個動作？",
+      "options": [
+        "呼叫 xQueueSend() 的那個 Task",
+        "receive_task 自己：它醒來後把自己登記回 Ready 列表",
+        "Idle Task：它負責定期巡邏所有等待列表",
+        "佇列硬體：佇列收到資料時發出電子訊號自動搬移"
+      ],
+      "answer": 0,
+      "explain": "`xQueueSend()` 內部的流程是：把資料寫入佇列 → **檢查這個佇列的等待列表有人嗎？** → 有 → 把它從等待列表移回 Ready 列表——這段程式碼是**在 send 方的執行時間裡**跑的，等於是 send_task「順手」把 receive_task 叫醒。選項 B 邏輯上不可能：Blocked Task 的程式碼 0 行被執行，它連「登記自己」的機會都沒有，這正是先有雞還是先有蛋的矛盾。選項 C 錯誤，Idle Task 只是最低優先權（0）的墊檔 Task，跑的是自己的空迴圈，不負責任何喚醒工作。選項 D 錯誤，Queue 是 FreeRTOS 用 RAM 做出來的**軟體**資料結構（例如位於 0x20001A40），不是硬體。"
+    },
+    {
+      "q": "send_task 呼叫 `vTaskDelay(1000)` 進入 Blocked（tick 週期 1ms）。1000ms 後它靠什麼機制回到 Ready？",
+      "options": [
+        "send_task 自己內建倒數計時器，數完 1000 就自己醒來",
+        "CPU 直接休眠 1000ms，硬體時間到自動跳回 send_task 繼續執行",
+        "Idle Task 在空轉時幫所有 Task 倒數，數到 0 就喚醒",
+        "Tick 中斷裡的排程器檢查 wake_time，到期就搬回 Ready"
+      ],
+      "answer": 3,
+      "explain": "`vTaskDelay(1000)` 做的事是：登記 `wake_time = 目前 tick + 1000`，然後把自己移出 Ready 列表進入 Blocked。之後每 1ms 硬體計時器觸發一次 **Tick 中斷**，中斷裡的排程器程式碼掃描：「有沒有 Blocked Task 的 wake_time 到了？」第 1000 次中斷時發現到期，把 send_task 搬回 Ready——**做檢查的是排程器（在中斷裡），不是 Task 自己醒來看時鐘**。選項 A 不可能，Blocked 期間它 0 行程式碼被執行，沒辦法倒數。選項 B 錯誤，CPU 這 1000ms 並沒有閒著，它在執行其他 Ready Task 或 Idle Task。選項 C 錯誤，Idle Task 跟計時完全無關，喚醒的責任在 Tick 中斷。"
+    },
+    {
+      "q": "設 `configTICK_RATE_HZ = 1000`（每 1ms 一次 tick）。Task 呼叫 `vTaskDelay(500)` 後，它大約會 Blocked 多久？期間 CPU 執行了它幾行程式碼？",
+      "options": [
+        "約 500ms；每個 tick 執行 1 行檢查程式碼，共約 500 行",
+        "約 500ms；0 行",
+        "約 500 秒；0 行",
+        "約 0.5ms；0 行"
+      ],
+      "answer": 1,
+      "explain": "`vTaskDelay()` 的參數單位是 **tick**，tick 週期 = 1/1000 秒 = 1ms，所以 500 個 tick ≈ **500ms**（想直接用毫秒表達可寫 `vTaskDelay(pdMS_TO_TICKS(500))`）。Blocked 期間 Task 完全不在 Ready 列表裡，CPU 執行它的程式碼行數是**精確的 0 行**——每 1ms 檢查 wake_time 的那段程式碼屬於 Tick 中斷裡的**排程器**，不是這個 Task 的程式碼。選項 A 是典型誤解，把排程器的檢查算到 Task 頭上；選項 C 把單位搞成秒（那要 tick 週期 1 秒、即 `configTICK_RATE_HZ = 1` 才成立）；選項 D 把 500 個 tick 誤算成 0.5ms。"
+    },
+    {
+      "q": "讀程式題：這是簡化版排程器。`case BLOCKED:` 底下只有一個 `break;`，這代表什麼意思？",
+      "code": "Task *pick_next_task(void)\n{\n    for (int i = 0; i < 3; i++) {\n        switch (tasks[i].state) {\n        case READY:\n            return &tasks[i];\n        case BLOCKED:\n            break;    /* ← 這行 */\n        case RUNNING:\n            break;\n        }\n    }\n    return &tasks[2];  /* Idle Task */\n}",
+      "options": [
+        "排程器直接跳過 Blocked Task，繼續看下一個",
+        "這是 bug：漏寫了喚醒 Blocked Task 的程式碼",
+        "break 會讓 BLOCKED 落入（fall-through）RUNNING 的處理邏輯",
+        "break 代表把這個 Blocked Task 從系統中刪除"
+      ],
+      "answer": 0,
+      "explain": "`break;` 在 `switch` 裡代表「這個 case 什麼都不做，跳出 switch」，於是 `for` 迴圈繼續檢查下一個 Task——Blocked Task 被**直接略過**，永遠不會成為 `return` 的對象，這 3 行就是「等待不佔 CPU」的全部祕密。選項 B 錯誤：喚醒本來就不是排程器挑人時的工作，那是 `xQueueSend()` 內部或 Tick 中斷的職責，這裡不寫喚醒程式碼是**正確設計**。選項 C 恰好說反了：有 `break` 才**不會** fall-through，如果把 break 拿掉才會掉進下一個 case。選項 D 錯誤，`break` 只是流程控制語法，不會刪除任何資料，該 Task 的 struct 還好好地留在 `tasks[]` 陣列裡等著被喚醒。"
+    },
+    {
+      "q": "時間線題：0ms 時 receive_task（優先權 2）因等佇列 Blocked，send_task（優先權 1）呼叫 vTaskDelay(1000) 也 Blocked。請問 0ms 到 1000ms 之間，CPU 在執行誰？",
+      "options": [
+        "receive_task，因為它的優先權在兩者之中比較高",
+        "輪流執行兩個 Blocked Task，各分一半時間",
+        "Idle Task（排程器自動建立的墊檔 Task）",
+        "CPU 硬體會完全停止運作，直到下一個中斷才恢復"
+      ],
+      "answer": 2,
+      "explain": "兩個 Task 都 Blocked，Ready 列表裡只剩排程器在 `vTaskStartScheduler()` 時自動建立的 **Idle Task**（優先權 0），所以這 1000ms CPU 都在跑 Idle Task 的空迴圈——這也是省電的好時機，可透過 `configUSE_TICKLESS_IDLE` 讓 CPU 進入睡眠模式。選項 A 錯誤：優先權再高，**Blocked 就是不在候選名單**，優先權只在 Ready Task 之間比較才有意義。選項 B 錯誤：Blocked Task 得到的 CPU 時間是精確的 0%，不是「比較少」。選項 D 不精確：CPU 沒有自己停止，它在執行 Idle Task；要真正睡眠也得靠 Idle 機制主動觸發低功耗指令，而不是憑空停機。",
+      "explainDiagram": "0ms~1000ms 的 Ready 列表：\n  [Idle Task]          ← 唯一的候選人\nBlocked 名單（CPU 看不見）：\n  receive_task（等 xQueue）\n  send_task（wake_time = 1000）"
+    },
+    {
+      "q": "receive_task 優先權 3（高），send_task 優先權 1（低）。send_task 執行到 `xQueueSend()` 把 receive_task 喚醒後，接下來會發生什麼？",
+      "code": "void send_task(void *pvParameters)   /* 優先權 1 */\n{\n    int32_t data = 42;\n    while (1) {\n        vTaskDelay(1000);\n        xQueueSend(xQueue, &data, 0);  /* 喚醒 receive_task */\n        printf(\"我是 send_task 的下一行\\n\");\n    }\n}",
+      "options": [
+        "send_task 會先把 printf 跑完、跑回 vTaskDelay 才切換",
+        "xQueueSend 內部就觸發切換，receive_task 立刻搶佔",
+        "要等下一次 Tick 中斷（最多 1ms 之後）才會切換過去",
+        "不會切換：已經在執行中的 Task 要跑完這一輪才能被換掉"
+      ],
+      "answer": 1,
+      "explain": "這就是五步驟的**步驟 5**：`xQueueSend()` 把 receive_task 搬回 Ready 後，發現它的優先權（3）**高於**目前執行中的 send_task（1），於是在 API 內部立刻觸發 context switch（FreeRTOS 內部機制類似 `portYIELD_WITHIN_API()`）——receive_task 馬上開始執行，`printf` 那行被晾在一邊，要等 receive_task 處理完資料、再度呼叫 `xQueueReceive()` 進 Blocked 之後，send_task 才能繼續。選項 A 描述的是「不可搶佔」或協作式排程的行為，FreeRTOS 預設 `configUSE_PREEMPTION = 1` 是搶佔式的。選項 C 錯誤：喚醒引起的搶佔**立即發生**，不必等 Tick 中斷，Tick 只負責時間類喚醒和同優先權輪轉。選項 D 完全違反搶佔式排程的定義——高優先權 Ready 就是可以隨時把低優先權踢下 CPU。"
+    },
+    {
+      "q": "抓陷阱題：這段程式把 timeout 從 portMAX_DELAY 改成 0。執行起來會發生什麼事？",
+      "code": "void receive_task(void *pvParameters)\n{\n    int32_t data;\n    while (1) {\n        if (xQueueReceive(xQueue, &data, 0) == pdPASS) {\n            printf(\"收到：%ld\\n\", data);\n        }\n    }\n}",
+      "options": [
+        "行為和 portMAX_DELAY 一樣，沒資料照樣進 Blocked",
+        "沒資料時會固定等 1 個 tick（1ms），逾時才返回 pdFAIL",
+        "編譯錯誤：timeout 參數宣告上不允許填 0",
+        "沒資料立刻返回 pdFAIL，整段退化成 100% 輪詢"
+      ],
+      "answer": 3,
+      "explain": "timeout 參數的意義是「**最多願意 Blocked 多少個 tick**」：填 0 就是「一個 tick 都不等」，佇列空時 `xQueueReceive()` **立刻**返回 `pdFAIL`，Task 從未離開 Ready 狀態，於是 `while(1)` 高速空轉、CPU 佔用 100%——寫法看起來像事件驅動，本質上跟第一個 bad 範例的輪詢一模一樣。選項 A 把 0 和 `portMAX_DELAY` 搞混了，兩者是光譜的兩個極端（0 = 不等，portMAX_DELAY = 無限等）。選項 B 描述的是 timeout 填 1 的行為，不是 0。選項 C 錯誤，0 是完全合法的參數值，在「順便看一眼、沒有就算了」的場景（例如已經被其他事件喚醒後順手清佇列）反而很有用——錯的不是 0 本身，是把它放進緊迫的 `while(1)` 裡當等待用。"
+    },
+    {
+      "q": "簡化版 Task 結構中有一個欄位 `void *wait_object;`（例如值為 0x20001A40）。這個欄位的用途是什麼？",
+      "code": "typedef struct {\n    char        name[20];\n    TaskState   state;\n    WaitingType wait_type;\n    void       *wait_object;   /* ← 這個欄位 */\n    uint32_t    wake_time;\n} Task;",
+      "options": [
+        "記錄這個 Task 正在等待「哪一個」核心物件",
+        "指向這個 Task 的堆疊頂端，切換時存放暫存器",
+        "指向下一個 Task 的 struct，把所有 Task 串成鏈結串列",
+        "暫存剛從佇列收到、還沒被處理的那筆資料"
+      ],
+      "answer": 0,
+      "explain": "系統裡可能同時有 3 個佇列、2 個號誌，光知道 `wait_type = WAITING_FOR_QUEUE` 不夠，還得知道**在等哪一個**佇列——`wait_object = (void *)0x20001A40` 就是那個佇列的位址。這樣當有人對 0x20001A40 這個佇列 `xQueueSend()` 時，才能準確喚醒「等這個佇列」的 Task，而不會誤喚醒在等別的佇列的人。（真實的 FreeRTOS 用相反方向實作：每個佇列自己帶一份等待列表，Task 掛進去——「Task 記得等誰」和「佇列記得誰在等」是同一件事的兩種寫法。）選項 B 描述的是 TCB 裡的 `pxTopOfStack` 欄位；選項 C 描述的是列表節點指標的工作；選項 D 錯誤，收到的資料是複製到 `xQueueReceive(q, &data, ...)` 你自己傳入的 `&data` 緩衝區，不會存在 TCB 裡。"
+    },
+    {
+      "q": "面試題：面試官問「FreeRTOS 的 Task 在等資料時為什麼不佔 CPU？」以下哪個回答最能展現你真的懂內部機制？",
+      "options": [
+        "「因為 FreeRTOS 有優化過，等待的 Task 執行得非常慢，幾乎量不到 CPU 佔用。」",
+        "「因為等待的 Task 只在每次 Tick 中斷時短暫醒來檢查一次條件，1ms 才檢查一次，平均佔用低到可以忽略。」",
+        "「因為 Task 被移出 Ready 列表、掛進等待列表；排程器只掃 Ready，所以是 0 行被執行；喚醒由 send 方在 Send 內部完成。」",
+        "「因為 CPU 在 Task 等待時會完全斷電省電，等資料來了硬體會重新開機繼續執行。」"
+      ],
+      "answer": 2,
+      "explain": "選項 C 講出了完整的因果鏈：**資料結構層面**（移出 Ready 列表、掛進等待列表）→ **排程器行為**（只掃 Ready 列表，所以是精確的 0 行、0%，不是「很低」）→ **喚醒的主動方**（send 方在 API 內部搬移 + 高優先權立即搶佔），這是面試官想聽到的深度。選項 A 是致命誤解——Blocked 不是「跑很慢」而是「完全不跑」，說出這句話面試大概就結束了。選項 B 是最迷惑人的錯誤：等**佇列**的 Task 跟 Tick 中斷的檢查無關（Tick 只檢查 `wake_time` 到期的時間類等待），而且做檢查的是**排程器的中斷程式碼**、不是 Task 自己「醒來」——Task 自始至終 0 行被執行。選項 D 混淆了 tickless idle 省電模式和排程機制，而且就算進低功耗模式也是 SRAM 保持供電的睡眠，不是斷電重開機。"
+    }
+  ]
+}

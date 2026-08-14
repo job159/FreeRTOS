@@ -1,0 +1,371 @@
+{
+  "id": "traps",
+  "num": 9,
+  "title": "常見陷阱總複習：六大地雷",
+  "subtitle": "把前八章最容易炸掉專案的六大地雷一次排除：Stack/Heap、狀態機、事件驅動、記憶體流失、ISR、死鎖",
+  "blocks": [
+    {
+      "type": "h3",
+      "text": "為什麼要有這一章？"
+    },
+    {
+      "type": "p",
+      "text": "前面八章你已經學會了 Task、排程器、佇列、Semaphore、Mutex、中斷與記憶體管理。但根據實務經驗，初學者寫 FreeRTOS 專案時，**90% 的當機都是同樣那幾顆地雷**踩出來的。這一章不教新東西，而是把六大地雷一顆一顆挖出來，每顆都給你「錯誤示範」和「正確示範」的完整程式碼對比。看完這章，你就是那個幫全班除錯的人。"
+    },
+    {
+      "type": "analogy",
+      "title": "🧨 類比：期末考前的錯題本",
+      "text": "考前最有效的複習不是把課本重讀一遍，而是翻開錯題本，把自己（和全班）最常錯的題目再做一次。這一章就是 FreeRTOS 的錯題本：六大地雷都是真實專案裡最常出現的 bug，而且每一顆都對應前面某一章的核心觀念。踩過一次、看懂為什麼炸，你才算真的學會。"
+    },
+    {
+      "type": "h3",
+      "text": "地雷一：Stack 和 Heap 混淆"
+    },
+    {
+      "type": "analogy",
+      "title": "🎫 類比：寄物櫃的號碼牌",
+      "text": "去游泳池把背包放進寄物櫃，你手上只拿到一張號碼牌。**號碼牌（指標）放在你的口袋（Stack）**，**背包（資料）放在寄物櫃（Heap）**。號碼牌本身只有 4 bytes 大，不管背包裡塞了 100 bytes 還是 10000 bytes。搞混這兩者，就會發生「以為把號碼牌撕掉背包就消失了」（記憶體流失）或「拿著過期號碼牌去開櫃」（懸空指標）這種悲劇。"
+    },
+    {
+      "type": "code",
+      "variant": "neutral",
+      "title": "示範：指標在 Stack、資料在 Heap",
+      "code": "void vDemoTask(void *pvParameters)\n{\n    /* 指標變數 pcBuf「本身」住在這個 Task 的 Stack 上，\n       位址約 0x2001FF74，大小只有 4 bytes */\n    char *pcBuf;\n\n    /* pvPortMalloc 配置的 100 bytes 住在 FreeRTOS Heap 上，\n       回傳的位址約 0x20000818 */\n    pcBuf = pvPortMalloc(100);\n\n    if (pcBuf != NULL)          /* 永遠先檢查 NULL！ */\n    {\n        pcBuf[0] = 'A';         /* 寫的是 Heap 上那 100 bytes */\n        vPortFree(pcBuf);       /* 用完把 100 bytes 還給 Heap */\n        pcBuf = NULL;           /* 避免懸空指標 */\n    }\n\n    vTaskDelete(NULL);\n}"
+    },
+    {
+      "type": "diagram",
+      "title": "記憶體地圖：號碼牌 vs 背包",
+      "text": "高位址 0x20020000\n ┌──────────────────────┐\n │  vDemoTask 的 Stack  │\n │  0x2001FF74: pcBuf   │ ← 指標本身 (4 bytes)\n │   內容 = 0x20000818  │    住在 Stack\n ├──────────────────────┤\n │      （空閒區）      │\n ├──────────────────────┤\n │   FreeRTOS Heap      │\n │  0x20000818:         │ ← malloc 來的 100 bytes\n │   [100 bytes 資料]   │    住在 Heap\n └──────────────────────┘\n低位址 0x20000000"
+    },
+    {
+      "type": "warn",
+      "title": "⚠️ 常見陷阱：搞混指標與資料的三種症狀",
+      "text": "症狀一：以為 `sizeof(pcBuf)` 是 100，其實是 4（指標本身的大小）。症狀二：Task 結束、Stack 被回收，就以為 Heap 上那 100 bytes 也自動消失——不會！只有 `vPortFree()` 能還。症狀三：把區域變數（Stack 上）的位址存進佇列傳給別的 Task，函式返回後那塊 Stack 被覆寫，對方拿到的是垃圾資料。"
+    },
+    {
+      "type": "h3",
+      "text": "地雷二：以為 Blocked 可以直接變 Running"
+    },
+    {
+      "type": "p",
+      "text": "很多人以為「資料進了佇列，等待中的 Task 就立刻開始跑」。錯！FreeRTOS 的狀態機**沒有 Blocked → Running 這條捷徑**。事件發生時，Task 只會從 Blocked 回到 **Ready**（排隊區），接著要等排程器確認「它是 Ready 列表中優先權最高的」，才會 Ready → Running。如果當時有另一個優先權 5 的 Task 正在跑，而它只有優先權 2，那它就得繼續在 Ready 排隊。"
+    },
+    {
+      "type": "diagram",
+      "title": "狀態轉換圖：沒有捷徑",
+      "text": "        呼叫阻塞 API\n Running ────────────► Blocked\n    ▲                     │\n    │ 排程器挑選           │ 事件發生\n    │ (最高優先權者)       ▼\n    └───────────────── Ready\n\n ✘ 錯：Blocked ──► Running（沒有這條路！）\n ✔ 對：Blocked ──► Ready ──► Running"
+    },
+    {
+      "type": "h3",
+      "text": "地雷三：以為 Task 等待時佔用 CPU"
+    },
+    {
+      "type": "p",
+      "text": "第二個誤解的雙胞胎：「Task 在等佇列，是不是像 `while(佇列是空的){}` 一樣一直轉、佔著 CPU？」完全不是！呼叫 `xQueueReceive()` 而佇列是空的時候，Task 會被**從 Ready 列表移除**、掛進等待名單，然後進入 Blocked。排程器每次挑人**只看 Ready 列表**——不在名單上，CPU 連看都不會看它一眼，佔用率是 0%。這就是第 8 章說的**事件驅動**：不輪詢、不空轉，事件來了才醒。"
+    },
+    {
+      "type": "timeline",
+      "title": "receive_task 等待 1000ms 的完整旅程",
+      "rows": [
+        { "t": "0ms", "event": "receive_task Running：呼叫 xQueueReceive()，發現佇列是空的" },
+        { "t": "0ms", "event": "receive_task 從 Ready 列表移除 → 進入 Blocked，CPU 佔用 0%" },
+        { "t": "0~1000ms", "event": "CPU 執行其他 Ready 的 Task；大家都沒事做時跑 Idle Task" },
+        { "t": "1000ms", "event": "感測器 ISR 呼叫 xQueueSendFromISR() 把資料丟進佇列" },
+        { "t": "1000ms", "event": "receive_task 被放回 Ready 列表：Blocked → Ready" },
+        { "t": "1000ms", "event": "排程器確認它是 Ready 中最高優先權 → Ready → Running，拿到資料" }
+      ]
+    },
+    {
+      "type": "tip",
+      "title": "💡 記住",
+      "text": "Blocked ＝ 不在 Ready 列表 ＝ 排程器完全不看它 ＝ CPU 佔用 0%。「等待」在 RTOS 裡是免費的，貴的是「空轉輪詢」。"
+    },
+    {
+      "type": "h3",
+      "text": "地雷四：忘記 free() —— 慢性失血"
+    },
+    {
+      "type": "p",
+      "text": "記憶體流失（memory leak）是**慢性病**：程式剛開機一切正常，跑了幾分鐘後突然 HardFault。假設 `configTOTAL_HEAP_SIZE` 是 15360 bytes，每圈迴圈 `pvPortMalloc(100)` 卻不 `vPortFree()`，那麼 15360 ÷ 100 ≈ **153 圈之後 Heap 就見底**，`pvPortMalloc` 開始回傳 `NULL`。如果你又沒檢查 `NULL` 就直接解參考，就是往位址 `0x00000000` 寫資料——HardFault，當場暴斃。"
+    },
+    {
+      "type": "code",
+      "variant": "bad",
+      "title": "❌ 錯誤：每圈流失 100 bytes，約 153 圈後暴斃",
+      "code": "/* configTOTAL_HEAP_SIZE = 15360 bytes */\nvoid vLeakTask(void *pvParameters)\n{\n    for (;;)\n    {\n        char *pcMsg = pvPortMalloc(100);   /* 每圈拿 100 bytes */\n\n        sprintf(pcMsg, \"hello\");           /* 沒檢查 NULL 就用！ */\n\n        /* 忘記 vPortFree(pcMsg) → 這 100 bytes 永遠要不回來 */\n\n        vTaskDelay(pdMS_TO_TICKS(10));\n    }\n}\n/* 15360 / 100 ≈ 153 圈後 Heap 耗盡\n   → pvPortMalloc 回傳 NULL\n   → sprintf 往 0x00000000 寫 → HardFault！ */"
+    },
+    {
+      "type": "code",
+      "variant": "good",
+      "title": "✅ 正確：檢查 NULL、有借有還",
+      "code": "void vSafeTask(void *pvParameters)\n{\n    for (;;)\n    {\n        char *pcMsg = pvPortMalloc(100);\n\n        if (pcMsg != NULL)            /* 第一道保險：檢查 NULL */\n        {\n            sprintf(pcMsg, \"hello\");\n            /* ...使用完畢... */\n            vPortFree(pcMsg);         /* 第二道保險：有借有還 */\n            pcMsg = NULL;             /* 第三道保險：清掉懸空指標 */\n        }\n        else\n        {\n            /* Heap 不夠時至少不要當機：記錄錯誤、亮警示燈 */\n        }\n\n        vTaskDelay(pdMS_TO_TICKS(10));\n    }\n}"
+    },
+    {
+      "type": "timeline",
+      "title": "Heap 耗盡倒數計時（每圈 10ms、流失 100 bytes）",
+      "rows": [
+        { "t": "第 1 圈 (10ms)", "event": "pvPortMalloc(100) 成功，Heap 剩約 15260 bytes" },
+        { "t": "第 77 圈 (770ms)", "event": "Heap 剩約 7660 bytes，一半血量沒了，程式看起來還很正常" },
+        { "t": "第 153 圈 (1530ms)", "event": "Heap 只剩約 60 bytes，不夠再給 100 bytes" },
+        { "t": "第 154 圈 (1540ms)", "event": "pvPortMalloc(100) 回傳 NULL" },
+        { "t": "第 154 圈 (1540ms)", "event": "sprintf(NULL, ...) 往位址 0x00000000 寫入 → HardFault" }
+      ]
+    },
+    {
+      "type": "h3",
+      "text": "地雷五：ISR 中用普通版 API"
+    },
+    {
+      "type": "p",
+      "text": "ISR（中斷服務常式）**不是 Task**：它沒有自己的 Task 控制區塊、不能被排程器掛起等待。普通版 `xQueueSend()` 在佇列滿的時候會嘗試把「目前的 Task」轉成 Blocked 來等——但 ISR 裡根本沒有「目前的 Task」可以掛！輕則 `configASSERT()` 失敗停在斷言，重則整個系統死當。所以 FreeRTOS 為每個常用 API 準備了 `FromISR` 版本：**絕不阻塞、立刻返回**，並用 `xHigherPriorityTaskWoken` 告訴你要不要在中斷結束時立刻切換 Task。"
+    },
+    {
+      "type": "code",
+      "variant": "bad",
+      "title": "❌ 錯誤：在 ISR 裡呼叫可能 Block 的普通版 API",
+      "code": "void EXTI0_IRQHandler(void)        /* 按鈕中斷 ISR */\n{\n    uint32_t ulEvent = 1;\n\n    /* 普通版 xQueueSend：佇列滿時會想 Block 等 100ms。\n       但 ISR 不是 Task、不能 Block！\n       → configASSERT 失敗 或 系統死當 */\n    xQueueSend(xEventQueue, &ulEvent, pdMS_TO_TICKS(100));\n}"
+    },
+    {
+      "type": "code",
+      "variant": "good",
+      "title": "✅ 正確：FromISR 版 + xHigherPriorityTaskWoken + portYIELD_FROM_ISR",
+      "code": "void EXTI0_IRQHandler(void)        /* 按鈕中斷 ISR */\n{\n    uint32_t ulEvent = 1;\n    BaseType_t xHigherPriorityTaskWoken = pdFALSE;\n\n    /* FromISR 版：絕不阻塞，佇列滿就立刻回傳 errQUEUE_FULL。\n       如果這一送喚醒了更高優先權的 Task，\n       xHigherPriorityTaskWoken 會被設成 pdTRUE */\n    xQueueSendFromISR(xEventQueue, &ulEvent,\n                      &xHigherPriorityTaskWoken);\n\n    /* 中斷結束時：若有更高優先權 Task 醒了，立刻切換過去，\n       讓事件「零延遲」被處理 */\n    portYIELD_FROM_ISR(xHigherPriorityTaskWoken);\n}"
+    },
+    {
+      "type": "compare",
+      "title": "普通版 vs FromISR 版",
+      "headers": ["比較項目", "普通版 xQueueSend", "FromISR 版 xQueueSendFromISR"],
+      "rows": [
+        ["可以在哪裡呼叫", "只能在 Task 裡", "只能在 ISR 裡"],
+        ["能不能 Block 等待", "可以（自己指定 timeout）", "絕對不行（連 timeout 參數都沒有）"],
+        ["佇列滿了怎麼辦", "最多等 timeout 這麼久", "立刻回傳 errQUEUE_FULL"],
+        ["喚醒高優先權 Task 時", "API 內部自動觸發切換", "要靠 xHigherPriorityTaskWoken + portYIELD_FROM_ISR"]
+      ]
+    },
+    {
+      "type": "h3",
+      "text": "地雷六：死鎖 —— 你等我、我等你"
+    },
+    {
+      "type": "analogy",
+      "title": "🍜 類比：兩個人各拿一支筷子",
+      "text": "桌上只有兩支筷子，A 和 B 都要湊滿一雙才能吃麵。A 先抓走左邊那支，B 同時抓走右邊那支。接著 A 等 B 手上那支、B 等 A 手上那支——兩個人都不肯先放，就這樣互瞪到天荒地老。這就是死鎖（deadlock）：**每個人都持有對方需要的資源，又都在等對方先放手**。解法出奇地簡單：規定「所有人一律先拿左邊那支、再拿右邊那支」，就永遠不會互瞪。"
+    },
+    {
+      "type": "code",
+      "variant": "bad",
+      "title": "❌ 錯誤：兩個 Task 取鎖順序相反 → 死鎖",
+      "code": "/* Task A：先拿 Mutex1，再拿 Mutex2 */\nvoid vTaskA(void *pvParameters)\n{\n    for (;;)\n    {\n        xSemaphoreTake(xMutex1, portMAX_DELAY);  /* 先拿 1 */\n        vTaskDelay(pdMS_TO_TICKS(10));           /* 這時被切走 */\n        xSemaphoreTake(xMutex2, portMAX_DELAY);  /* 再等 2 ← 卡死 */\n        /* ...存取共享資源... */\n        xSemaphoreGive(xMutex2);\n        xSemaphoreGive(xMutex1);\n    }\n}\n\n/* Task B：順序相反！先拿 Mutex2，再拿 Mutex1 */\nvoid vTaskB(void *pvParameters)\n{\n    for (;;)\n    {\n        xSemaphoreTake(xMutex2, portMAX_DELAY);  /* 先拿 2 */\n        xSemaphoreTake(xMutex1, portMAX_DELAY);  /* 再等 1 ← 卡死 */\n        /* ...存取共享資源... */\n        xSemaphoreGive(xMutex1);\n        xSemaphoreGive(xMutex2);\n    }\n}"
+    },
+    {
+      "type": "timeline",
+      "title": "死鎖是怎麼一步一步發生的",
+      "rows": [
+        { "t": "0ms", "event": "Task A Running：xSemaphoreTake(xMutex1) 成功，A 持有 Mutex1" },
+        { "t": "1ms", "event": "A 呼叫 vTaskDelay(10ms) → Blocked，排程器切到 Task B" },
+        { "t": "1ms", "event": "Task B Running：xSemaphoreTake(xMutex2) 成功，B 持有 Mutex2" },
+        { "t": "2ms", "event": "B 想拿 Mutex1 → 被 A 持有 → B 進入 Blocked 等待" },
+        { "t": "11ms", "event": "A 醒來（Blocked → Ready → Running），想拿 Mutex2 → 被 B 持有 → A 也 Blocked" },
+        { "t": "11ms 之後", "event": "A 等 B 放 Mutex2、B 等 A 放 Mutex1 → 兩者永遠 Blocked，死鎖成立" }
+      ]
+    },
+    {
+      "type": "code",
+      "variant": "good",
+      "title": "✅ 正確：全部 Task 統一取鎖順序",
+      "code": "/* 全專案立一條鐵律：\n   「需要多把 Mutex 時，一律先拿 Mutex1、再拿 Mutex2」 */\n\nvoid vTaskA(void *pvParameters)\n{\n    for (;;)\n    {\n        xSemaphoreTake(xMutex1, portMAX_DELAY);  /* 1 → 2 */\n        xSemaphoreTake(xMutex2, portMAX_DELAY);\n        /* ...存取共享資源... */\n        xSemaphoreGive(xMutex2);   /* 釋放順序相反：2 → 1 */\n        xSemaphoreGive(xMutex1);\n        vTaskDelay(pdMS_TO_TICKS(10));\n    }\n}\n\nvoid vTaskB(void *pvParameters)\n{\n    for (;;)\n    {\n        xSemaphoreTake(xMutex1, portMAX_DELAY);  /* 同樣 1 → 2 */\n        xSemaphoreTake(xMutex2, portMAX_DELAY);\n        /* ...存取共享資源... */\n        xSemaphoreGive(xMutex2);\n        xSemaphoreGive(xMutex1);\n        vTaskDelay(pdMS_TO_TICKS(10));\n    }\n}\n/* 誰先搶到 Mutex1，另一個就乖乖排隊等整組，\n   永遠不會出現「各持一把互等」的局面 */"
+    },
+    {
+      "type": "h3",
+      "text": "加碼：三個小地雷，一樣會炸"
+    },
+    {
+      "type": "list",
+      "items": [
+        "小地雷 A：`xTaskCreate()` 的 stack 大小單位是 **word（4 bytes）**，不是 byte。寫 128 得到的是 128 × 4 = 512 bytes。",
+        "小地雷 B：`vTaskDelay(1000)` 的 1000 是 **tick 數**，不是毫秒。tick 多長取決於 `configTICK_RATE_HZ`，想要毫秒請一律用 `pdMS_TO_TICKS(1000)`。",
+        "小地雷 C：`vTaskStartScheduler()` 正常情況**永不返回**——它之後的程式碼一行都不會執行，開機初始化務必寫在它之前。"
+      ]
+    },
+    {
+      "type": "code",
+      "variant": "neutral",
+      "title": "三個小地雷現場示範",
+      "code": "int main(void)\n{\n    /* 小地雷 A：第 3 個參數單位是 word！\n       128 words × 4 bytes = 512 bytes 的 Stack */\n    xTaskCreate(vBlinkTask, \"LED\", 128, NULL, 2, NULL);\n\n    vTaskStartScheduler();   /* 交出控制權，正常情況永不返回 */\n\n    /* 小地雷 C：下面這行永遠不會被執行！ */\n    printf(\"boot ok\\n\");\n\n    for (;;);                /* 只有 Heap 不夠開 Idle Task 才會到這 */\n}\n\nvoid vBlinkTask(void *pvParameters)\n{\n    for (;;)\n    {\n        /* 小地雷 B：\n           vTaskDelay(1000)  → 1000 個 tick，\n           若 configTICK_RATE_HZ = 100（1 tick = 10ms），\n           實際延遲 1000 × 10ms = 10 秒！ */\n        vTaskDelay(pdMS_TO_TICKS(1000));  /* ✅ 確定是 1000ms */\n    }\n}"
+    },
+    {
+      "type": "warn",
+      "title": "⚠️ 常見陷阱：tick 換算算給你看",
+      "text": "`configTICK_RATE_HZ = 100` 代表每秒 100 個 tick，1 tick = 10ms。此時 `vTaskDelay(1000)` = 1000 tick × 10ms = **10 秒**，比你想的 1 秒慢了 10 倍！換成 `configTICK_RATE_HZ = 1000` 時同一行又變成 1 秒——同一份程式碼在不同設定下行為不同，這就是為什麼一定要用 `pdMS_TO_TICKS()` 把意圖寫死成毫秒。"
+    },
+    {
+      "type": "tip",
+      "title": "💡 記住：交件前的排雷檢查清單",
+      "text": "① 每個 `pvPortMalloc` 都檢查了 NULL？都有對應的 `vPortFree`？② ISR 裡的 API 全部都是 `FromISR` 結尾？結尾有 `portYIELD_FROM_ISR`？③ 需要多把 Mutex 的地方，全專案取鎖順序一致？④ 所有延遲都包了 `pdMS_TO_TICKS()`？⑤ stack 大小記得單位是 word？⑥ 初始化程式碼都在 `vTaskStartScheduler()` 之前？六題全勾，才准出貨。"
+    },
+    {
+      "type": "interview",
+      "q": "請舉出三個 FreeRTOS 開發最常見的錯誤，並說明如何避免。",
+      "a": "第一是 ISR 裡誤用普通版 API：ISR 不是 Task、不能阻塞，所以中斷裡必須用 xQueueSendFromISR 這類 FromISR 版本，搭配 xHigherPriorityTaskWoken 和 portYIELD_FROM_ISR 在中斷結束時立刻切換到被喚醒的高優先權 Task。第二是記憶體流失：pvPortMalloc 之後忘記 vPortFree，Heap 會慢慢耗盡直到回傳 NULL，若又沒檢查 NULL 就解參考會直接 HardFault，所以我堅持「檢查 NULL、有借有還、用完清指標」三步驟。第三是死鎖：兩個 Task 以相反順序取兩把 Mutex，就會互相持有對方要的鎖、永遠互等，解法是全專案訂死統一的取鎖順序。另外我也會注意 xTaskCreate 的 stack 單位是 word 不是 byte、延遲一律用 pdMS_TO_TICKS 換算，避免 tick 設定不同造成時間差十倍的問題。"
+    }
+  ],
+  "questions": [
+    {
+      "q": "執行 `char *pcBuf = pvPortMalloc(100);` 之後，指標變數 pcBuf 本身和那 100 bytes 資料分別放在哪裡？",
+      "options": [
+        "兩者都在 Task 的 Stack 上，函式返回時一起消失",
+        "兩者都在 FreeRTOS Heap 上，要用 vPortFree 一起歸還",
+        "pcBuf 本身在 Stack 上，100 bytes 資料在 Heap 上",
+        "pcBuf 在 Heap 上，100 bytes 資料在 Stack 上"
+      ],
+      "answer": 2,
+      "explain": "正確答案是 C：`pcBuf` 是在函式裡宣告的區域變數，所以它「本身」（一個 4 bytes 的位址值，例如放在 `0x2001FF74`）住在該 Task 的 Stack 上；而 `pvPortMalloc(100)` 配置出來的 100 bytes（例如從 `0x20000818` 開始）住在 FreeRTOS Heap 上，`pcBuf` 的內容就是這個 Heap 位址。選項 A 錯在把資料也算進 Stack——Stack 上只有那張 4 bytes 的「號碼牌」。選項 B 錯在指標變數是區域變數，編譯器把它放在 Stack，不會放進 Heap。選項 D 剛好整個顛倒，若真是這樣，`sizeof(pcBuf)` 就不會是 4 了。",
+      "explainDiagram": "高位址 0x20020000\n  Stack:  0x2001FF74 → pcBuf（內容=0x20000818）\n  Heap :  0x20000818 → [100 bytes 資料]\n低位址 0x20000000"
+    },
+    {
+      "q": "一個 Blocked 中的 Task 等到了它要的事件（例如資料進了佇列），它接下來會先進入哪個狀態？",
+      "options": [
+        "直接進入 Running，立刻開始執行",
+        "先進入 Ready，等排程器挑選後才可能 Running",
+        "進入 Suspended，等別的 Task 呼叫 vTaskResume",
+        "Task 會被刪除後重新建立"
+      ],
+      "answer": 1,
+      "explain": "正確答案是 B：FreeRTOS 的狀態機沒有 Blocked → Running 的捷徑，事件發生只會讓 Task 從等待名單移回 **Ready 列表**，接著必須由排程器確認「它是 Ready 中優先權最高的」才會 Ready → Running。選項 A 是最常見的誤解——如果當下有一個優先權 5 的 Task 正在跑，而剛醒來的 Task 只有優先權 2，它就得繼續在 Ready 排隊。選項 C 搞混了 Suspended：那是 `vTaskSuspend()` 才會進入的狀態，跟等事件無關。選項 D 完全捏造，事件等待不會刪除任何 Task。",
+      "explainDiagram": "✘ 錯：Blocked ──► Running（沒有這條路）\n✔ 對：Blocked ──► Ready ──► Running\n            事件發生      排程器挑選(最高優先權)"
+    },
+    {
+      "q": "receive_task 呼叫 `xQueueReceive(xQ, &data, portMAX_DELAY)` 而佇列是空的。在等待期間，這個 Task 佔用多少 CPU？",
+      "options": [
+        "幾乎 0%：排程器根本不會看它",
+        "接近 100%：它在迴圈裡不斷檢查佇列有沒有資料",
+        "約 50%：它和其他 Task 輪流分配時間片",
+        "取決於它的優先權，優先權越高佔越多"
+      ],
+      "answer": 0,
+      "explain": "正確答案是 A：佇列空時呼叫 `xQueueReceive` 會讓 Task 立刻被從 Ready 列表移除、進入 Blocked，而排程器每次 tick 挑人**只看 Ready 列表**，所以等待中的 Task 佔用 CPU 是 0%——這就是事件驅動的精髓。選項 B 描述的是「輪詢（polling）」寫法，也就是 `while(空){}` 空轉，那正是 RTOS 要幫你消滅的壞習慣。選項 C 錯在 Blocked 的 Task 根本不參與時間片輪流，輪流只發生在同優先權的 Ready Task 之間。選項 D 錯在優先權只影響「Ready 時誰先跑」，Blocked 的 Task 連被考慮的資格都沒有，優先權再高也是 0%。"
+    },
+    {
+      "q": "Heap 總大小是 15360 bytes。下面這段程式碼大約執行幾圈後，pvPortMalloc 會開始回傳 NULL？",
+      "code": "void vLogTask(void *pvParameters)\n{\n    for (;;)\n    {\n        char *pcLog = pvPortMalloc(100);\n        sprintf(pcLog, \"tick=%lu\",\n                (unsigned long)xTaskGetTickCount());\n        /* 沒有 vPortFree(pcLog) */\n        vTaskDelay(pdMS_TO_TICKS(10));\n    }\n}",
+      "options": [
+        "約 15 圈",
+        "約 153 圈",
+        "約 1536 圈",
+        "永遠不會，FreeRTOS 會自動回收"
+      ],
+      "answer": 1,
+      "explain": "正確答案是 B：每圈流失 100 bytes 且從不歸還，15360 ÷ 100 ≈ **153 圈**後 Heap 見底（實際上每筆配置還有幾 bytes 的管理負擔，所以會更早一點）。以每圈 10ms 計算，大約開機 1.5 秒後 `pvPortMalloc` 就回傳 NULL，而這段程式碼沒檢查 NULL 就交給 `sprintf` 解參考，會往位址 `0x00000000` 寫入而觸發 HardFault。選項 A 的 15 圈相當於只有 1536 bytes 的 Heap，差了十倍；選項 C 的 1536 圈需要 153600 bytes，超出 Heap 十倍。選項 D 是致命誤解：FreeRTOS **沒有垃圾回收機制**，`pvPortMalloc` 借走的記憶體只有 `vPortFree` 能還。",
+      "explainDiagram": "第 1 圈   : Heap 剩約 15260 bytes\n第 77 圈  : Heap 剩約 7660 bytes\n第 153 圈 : Heap 剩約 60 bytes（不夠 100）\n第 154 圈 : pvPortMalloc → NULL → sprintf 解參考 → HardFault"
+    },
+    {
+      "q": "下面這段中斷服務常式（ISR）有一個致命問題，是什麼？",
+      "code": "void EXTI0_IRQHandler(void)   /* 按鈕中斷 */\n{\n    uint32_t ulEvt = 1;\n    xQueueSend(xEventQueue, &ulEvt, pdMS_TO_TICKS(100));\n}",
+      "options": [
+        "ISR 裡不能呼叫可能 Block 的 xQueueSend",
+        "佇列名稱 xEventQueue 不符合命名規範",
+        "timeout 太短，應該改成 portMAX_DELAY",
+        "應該先呼叫 taskENTER_CRITICAL() 再送資料"
+      ],
+      "answer": 0,
+      "explain": "正確答案是 A：`xQueueSend` 在佇列滿時會嘗試把「目前的 Task」掛成 Blocked 等 100ms，但 ISR 不是 Task、沒有可以掛起的執行環境，結果就是 `configASSERT` 失敗或系統死當——ISR 裡一律要用絕不阻塞的 `xQueueSendFromISR`。選項 B 純粹是干擾項，命名不影響正確性。選項 C 恰好反了：把 timeout 加大到 `portMAX_DELAY` 只會讓「試圖阻塞」的問題更嚴重，FromISR 版本連 timeout 參數都沒有，因為它根本不允許等。選項 D 錯在 `taskENTER_CRITICAL()` 是 Task 端的臨界區巨集，不但救不了阻塞問題，在 ISR 裡也應該用 `taskENTER_CRITICAL_FROM_ISR()` 這類 ISR 專用版本。",
+      "explainCode": "void EXTI0_IRQHandler(void)\n{\n    uint32_t ulEvt = 1;\n    BaseType_t xHigherPriorityTaskWoken = pdFALSE;\n\n    xQueueSendFromISR(xEventQueue, &ulEvt,\n                      &xHigherPriorityTaskWoken);\n\n    portYIELD_FROM_ISR(xHigherPriorityTaskWoken);\n}"
+    },
+    {
+      "q": "在 FromISR 版 API 中，參數 `xHigherPriorityTaskWoken` 的作用是什麼？",
+      "options": [
+        "用來暫時提高這個 ISR 本身在 NVIC 的中斷優先權",
+        "用來回報這次操作之後，佇列裡還剩下幾個空位",
+        "用來防止這個 ISR 被更高優先權的中斷巢狀打斷",
+        "記錄這次是否喚醒了更高優先權的 Task"
+      ],
+      "answer": 3,
+      "explain": "正確答案是 D：當 `xQueueSendFromISR` 發現「因為這筆資料而醒來的 Task，優先權比被中斷打斷的那個 Task 高」時，會把 `xHigherPriorityTaskWoken` 設成 `pdTRUE`；ISR 結尾呼叫 `portYIELD_FROM_ISR(xHigherPriorityTaskWoken)`，若為 `pdTRUE` 就在中斷返回的瞬間直接切到高優先權 Task，事件延遲趨近於 0，而不用等到下一次 tick（最多可能晚 1ms 甚至更久）。選項 A 錯：中斷本身的優先權由 NVIC 硬體暫存器設定，跟這個變數無關。選項 B 錯：查空位是 `uxQueueSpacesAvailable` 的工作。選項 C 錯：巢狀中斷的管理靠中斷優先權設定，不靠這個旗標。記得每次進 ISR 都要把它初始化為 `pdFALSE`。"
+    },
+    {
+      "q": "Task A 和 Task B 都需要 Mutex1 和 Mutex2。執行下面的程式碼，最可能發生什麼事？",
+      "code": "void vTaskA(void *pv)\n{\n    xSemaphoreTake(xMutex1, portMAX_DELAY);\n    vTaskDelay(pdMS_TO_TICKS(10));\n    xSemaphoreTake(xMutex2, portMAX_DELAY);\n    /* ... */\n}\n\nvoid vTaskB(void *pv)\n{\n    xSemaphoreTake(xMutex2, portMAX_DELAY);\n    xSemaphoreTake(xMutex1, portMAX_DELAY);\n    /* ... */\n}",
+      "options": [
+        "Task B 優先權較高的話，最後一定能搶到兩把 Mutex",
+        "FreeRTOS 會偵測到問題並自動重新啟動其中一個 Task",
+        "A 和 B 各持一把鎖、互等對方手上那把——死鎖",
+        "Mutex 的優先權繼承機制會出手，自動解開這個僵局"
+      ],
+      "answer": 2,
+      "explain": "正確答案是 C：A 在 0ms 拿到 Mutex1 後去睡 10ms，B 趁機拿到 Mutex2，接著 B 要 Mutex1（被 A 持有）而 Blocked；11ms 時 A 醒來要 Mutex2（被 B 持有）也 Blocked——兩者各持有對方要的鎖、又都用 `portMAX_DELAY` 無限等待，永遠不會有人先放手，這就是教科書級的死鎖。選項 A 錯：優先權再高也搶不走**別人已持有的 Mutex**，Mutex 只有持有者能 Give。選項 B 錯：FreeRTOS 沒有內建死鎖偵測與自動重啟機制，頂多靠你自己設 timeout 或 watchdog 補救。選項 D 錯：優先權繼承只能縮短「高優先權 Task 等鎖」的時間、對付優先權反轉，它無法讓任何一方憑空放掉手上的鎖，救不了互等的死結。",
+      "explainDiagram": "0ms : A 拿到 Mutex1\n1ms : A 睡 10ms → 切到 B，B 拿到 Mutex2\n2ms : B 要 Mutex1（A 持有）→ B Blocked\n11ms: A 要 Mutex2（B 持有）→ A Blocked\n之後: A 等 B、B 等 A → 死鎖"
+    },
+    {
+      "q": "承上題，下列哪個做法能「根本避免」這個死鎖？",
+      "options": [
+        "提高 Task A 的優先權，讓它每次都先跑完",
+        "統一取鎖順序：都先拿 Mutex1、再拿 Mutex2",
+        "在每次 Take 之前先 vTaskDelay(1)，把時間錯開",
+        "把兩把 Mutex 都換成 Binary Semaphore"
+      ],
+      "answer": 1,
+      "explain": "正確答案是 B：死鎖的成因是「環狀等待」——A 等 B 的、B 等 A 的。只要全專案規定取鎖順序一致（例如一律 Mutex1 → Mutex2），那麼誰先拿到 Mutex1，另一方就會在第一關就排隊等候、手上不會握著 Mutex2，環狀等待從結構上被消滅。選項 A 錯：優先權只影響排程順序，只要時序湊巧（例如 A 拿到 Mutex1 後因中斷被延遲），B 還是可能先拿走 Mutex2，死鎖依然可能發生。選項 C 錯：`vTaskDelay(1)` 只是降低撞上的機率，屬於「靠運氣」的做法，在量產的一百萬台裝置上總有幾台會踩中。選項 D 錯：Binary Semaphore 不但同樣會死鎖，還少了 Mutex 的優先權繼承和「持有者才能 Give」的保護，是倒退而非解法。"
+    },
+    {
+      "q": "在 32 位元 MCU 上執行 `xTaskCreate(vBlink, \"LED\", 128, NULL, 2, NULL);`，這個 Task 實際分到多大的 Stack？",
+      "code": "xTaskCreate(vBlink,   /* Task 函式 */\n            \"LED\",    /* 名稱 */\n            128,      /* ← 這個 128 的單位是什麼？ */\n            NULL, 2, NULL);",
+      "options": [
+        "128 bytes",
+        "256 bytes",
+        "512 bytes",
+        "1024 bytes"
+      ],
+      "answer": 2,
+      "explain": "正確答案是 C：`xTaskCreate` 第 3 個參數的單位是 **word（StackType_t）**，在 32 位元 MCU 上 1 word = 4 bytes，所以 128 words × 4 = **512 bytes**。選項 A 是最經典的誤會——如果你以為單位是 byte 而想給 512 bytes 卻寫了 512，實際會拿到 2048 bytes，Heap 一下就被吃光；反過來想省記憶體寫 32，實際只有 128 bytes，一呼叫 `sprintf` 就 Stack 溢位。選項 B 和 D 對應 2 bytes 和 8 bytes 的 word 大小，都不是 Cortex-M 這類 32 位元 MCU 的情況。順帶複習：`configMINIMAL_STACK_SIZE` 的單位同樣是 word。"
+    },
+    {
+      "q": "系統設定 `configTICK_RATE_HZ = 100`。執行 `vTaskDelay(1000);` 實際會延遲多久？",
+      "code": "/* FreeRTOSConfig.h */\n#define configTICK_RATE_HZ  100   /* 每秒 100 個 tick */\n\n/* Task 裡 */\nvTaskDelay(1000);   /* 期望延遲 1 秒？ */",
+      "options": [
+        "1 秒",
+        "100ms",
+        "10 秒",
+        "1000 個 tick 在任何設定下都等於 1000ms"
+      ],
+      "answer": 2,
+      "explain": "正確答案是 C：`vTaskDelay` 的參數單位是 **tick**，`configTICK_RATE_HZ = 100` 代表 1 tick = 1/100 秒 = 10ms，所以 1000 tick × 10ms = **10 秒**，比直覺的 1 秒慢了整整 10 倍。選項 A 只有在 `configTICK_RATE_HZ = 1000`（1 tick = 1ms）時才成立，這正是這個地雷的陰險之處——同一行程式碼換塊板子行為就變了。選項 B 是把換算方向弄反的結果。選項 D 是根本性的誤解，tick 和 ms 的關係完全由設定決定。正確寫法是 `vTaskDelay(pdMS_TO_TICKS(1000))`，這個巨集會自動用 `configTICK_RATE_HZ` 換算，在任何設定下都是準確的 1000ms。",
+      "explainCode": "/* pdMS_TO_TICKS 的換算（概念）：\n   ticks = ms × configTICK_RATE_HZ / 1000\n   1000ms × 100 / 1000 = 100 ticks → 剛好 1 秒 */\nvTaskDelay(pdMS_TO_TICKS(1000));   /* ✅ 永遠是 1000ms */"
+    },
+    {
+      "q": "下面 main 函式裡的 printf 什麼時候會被執行？",
+      "code": "int main(void)\n{\n    xTaskCreate(vBlink, \"LED\", 128, NULL, 2, NULL);\n\n    vTaskStartScheduler();\n\n    printf(\"boot ok\\n\");   /* ← 這行何時執行？ */\n    for (;;);\n}",
+      "options": [
+        "在排程器啟動之前執行一次",
+        "排程器啟動後馬上執行",
+        "每次系統進入 Idle 時執行",
+        "正常情況永遠不會執行"
+      ],
+      "answer": 3,
+      "explain": "正確答案是 D：`vTaskStartScheduler()` 一旦成功啟動，控制權就永久交給排程器和各個 Task，**這個函式正常情況永不返回**，所以它後面的 `printf` 一行都輪不到。唯一會「走到」後面的情況是啟動失敗——通常是 Heap 剩餘空間不足以建立 Idle Task（或 Timer Task）時，`vTaskStartScheduler` 才會返回，所以有些範本會在後面放錯誤處理迴圈。選項 A 錯在順序：這行寫在呼叫之後，不可能先執行。選項 B 和 C 都誤以為 main 還會被「排進去跑」，但 main 不是 Task，排程器啟動後就再也回不去 main 的世界了。因此所有硬體初始化、Task/佇列建立都必須寫在 `vTaskStartScheduler()` 之前。"
+    },
+    {
+      "q": "抓 bug 時間！下面這段程式碼總共有幾個問題？",
+      "code": "void vWorker(void *pvParameters)\n{\n    for (;;)\n    {\n        char *pcData = pvPortMalloc(64);\n        pcData[0] = 0x5A;      /* 標記資料開頭 */\n        /* ...處理資料，處理完不再需要... */\n        vTaskDelay(500);       /* 想延遲 500ms */\n    }\n}",
+      "options": [
+        "1 個",
+        "2 個",
+        "3 個",
+        "0 個，這段程式碼沒有問題"
+      ],
+      "answer": 2,
+      "explain": "正確答案是 C，共 **3 個問題**。第一：`pvPortMalloc(64)` 的回傳值沒檢查 `NULL` 就直接 `pcData[0] = 0x5A`，Heap 耗盡時等於往 `0x00000000` 寫入，直接 HardFault。第二：每圈拿 64 bytes 卻沒有 `vPortFree`，是標準的記憶體流失——若 Heap 是 15360 bytes，大約 240 圈後 malloc 就開始失敗。第三：`vTaskDelay(500)` 的 500 是 tick 不是 ms，註解說想延遲 500ms，但在 `configTICK_RATE_HZ = 100` 的板子上會變成 5 秒，必須寫 `pdMS_TO_TICKS(500)`。選項 D 千萬別選——這段程式碼「編譯完全沒有錯誤」，三個 bug 都是編譯器抓不到、只會在執行期爆炸的類型，這正是 RTOS 除錯困難的地方。",
+      "explainCode": "void vWorker(void *pvParameters)\n{\n    for (;;)\n    {\n        char *pcData = pvPortMalloc(64);\n        if (pcData != NULL)              /* 修正 1：檢查 NULL */\n        {\n            pcData[0] = 0x5A;\n            /* ...處理資料... */\n            vPortFree(pcData);           /* 修正 2：有借有還 */\n            pcData = NULL;\n        }\n        vTaskDelay(pdMS_TO_TICKS(500));  /* 修正 3：換算成 ms */\n    }\n}"
+    },
+    {
+      "q": "面試題：為什麼保護共享資源（例如兩個 Task 共用的 UART）建議用 Mutex 而不是 Binary Semaphore？",
+      "options": [
+        "因為 Binary Semaphore 比較耗記憶體，Mutex 比較省",
+        "因為 Mutex 有優先權繼承機制、且只有持有者能 Give，專為互斥保護設計",
+        "兩者功能完全一樣，只是名字不同，用哪個都行",
+        "因為 Mutex 可以在 ISR 裡使用，Binary Semaphore 不行"
+      ],
+      "answer": 1,
+      "explain": "正確答案是 B，理由有兩層。第一層是**優先權繼承**：低優先權 Task 持有 Mutex 時，若高優先權 Task 來等這把鎖，持有者的優先權會被暫時拉高到與等待者相同，避免中間優先權的 Task 插隊造成「優先權反轉」——1997 年火星探路者號就是栽在這個問題上；Binary Semaphore 沒有這個機制。第二層是**所有權**：Mutex 概念上只有 Take 成功的那個 Task 應該 Give，符合「誰上鎖誰開鎖」的互斥語意；Semaphore 則誰都能 Give，適合的是 ISR 通知 Task 這類「訊號」場景。選項 A 錯：兩者記憶體用量幾乎相同，且這不是選擇依據。選項 C 錯：上述兩個差異都是實實在在的行為差異。選項 D 剛好講反：Mutex 因為涉及優先權繼承，**不能**在 ISR 中使用，反而 Binary Semaphore 有 `xSemaphoreGiveFromISR` 可以在 ISR 裡用。"
+    }
+  ]
+}

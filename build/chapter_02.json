@@ -1,0 +1,302 @@
+{
+  "id": "states",
+  "num": 2,
+  "title": "狀態機篇：五種 Task 狀態",
+  "subtitle": "搞懂 Running、Ready、Blocked、Suspended、Deleted 五種狀態，以及「Blocked 必須先回 Ready」的鐵則",
+  "blocks": [
+    {
+      "type": "h3",
+      "text": "為什麼要先搞懂狀態機？"
+    },
+    {
+      "type": "p",
+      "text": "上一章我們建立了 Task，但你有沒有想過：板子上只有 **1 顆單核心 CPU**，卻同時跑著 5 個 Task，它們到底是怎麼「輪流」的？答案就藏在 **Task 狀態機** 裡。FreeRTOS 幫每個 Task 貼上一張狀態標籤：`Running`、`Ready`、`Blocked`、`Suspended`、`Deleted`，排程器（scheduler）就是看著這些標籤決定「現在該誰上場」。看懂狀態機，你就看懂了 RTOS 的一半。"
+    },
+    {
+      "type": "analogy",
+      "title": "🏥 類比：診所看診",
+      "text": "把 CPU 想成一間只有 1 個診間的診所。**Running** = 正在診間裡看診的病人（診間只有一間，所以永遠只有 1 個人在看診）。**Ready** = 坐在候診區、號碼牌拿好隨時能進去的病人。**Blocked** = 回家等通知的病人——他跟櫃檯說「檢驗報告（事件）出來打給我，或最晚 1000 分鐘後我自己回來（逾時）」，人不在候診區，完全不佔位子。**Suspended** = 被櫃檯「凍結掛號」的病人——沒有鬧鐘、沒有電話通知，除非櫃檯人員親自解除凍結（vTaskResume），否則永遠不會被叫號。**Deleted** = 病歷被銷毀，這個人從系統中消失了。"
+    },
+    {
+      "type": "h3",
+      "text": "五種狀態總覽"
+    },
+    {
+      "type": "list",
+      "items": [
+        "**Running（執行中）**：正在使用 CPU 的那一個 Task。單核心上任一時刻最多只有 1 個。",
+        "**Ready（就緒）**：萬事俱備、只欠 CPU。它在「Ready 列表」裡排隊，排程器隨時可能挑它上場。",
+        "**Blocked（阻塞）**：在等某件事——等時間到（vTaskDelay）、等佇列資料（xQueueReceive）、等 Semaphore（xSemaphoreTake）。有「鬧鐘」：事件發生或逾時就會自動醒來回到 Ready。",
+        "**Suspended（暫停）**：被 vTaskSuspend() 凍結。沒有鬧鐘、沒有逾時，唯一的出口是別人呼叫 vTaskResume()。",
+        "**Deleted（已刪除）**：被 vTaskDelete() 刪除，等著 idle task 回收它的 TCB 與堆疊記憶體。"
+      ]
+    },
+    {
+      "type": "code",
+      "variant": "neutral",
+      "title": "🔢 用 C 的 enum 表達五種狀態（教學版）",
+      "code": "#include <stdio.h>\n\n/* 教學版：用 enum 幫五種狀態編號 */\ntypedef enum {\n    READY     = 0,   /* 排隊等 CPU */\n    BLOCKED   = 1,   /* 等事件或等時間，有「鬧鐘」 */\n    RUNNING   = 2,   /* 正在用 CPU（單核心只有 1 個） */\n    SUSPENDED = 3,   /* 被凍結，只有 vTaskResume() 能救 */\n    DELETED   = 4    /* 已刪除，等 idle task 回收記憶體 */\n} TaskState_t;\n\n/* 用 switch case 把狀態代碼轉成名稱 */\nconst char *StateToString(TaskState_t state)\n{\n    switch (state) {\n        case READY:     return \"Ready\";\n        case BLOCKED:   return \"Blocked\";\n        case RUNNING:   return \"Running\";\n        case SUSPENDED: return \"Suspended\";\n        case DELETED:   return \"Deleted\";\n        default:        return \"Unknown\";\n    }\n}\n\nint main(void)\n{\n    TaskState_t s = BLOCKED;\n    printf(\"狀態代碼 %d = %s\\n\", s, StateToString(s));\n    /* 印出：狀態代碼 1 = Blocked */\n\n    s = RUNNING;\n    printf(\"狀態代碼 %d = %s\\n\", s, StateToString(s));\n    /* 印出：狀態代碼 2 = Running */\n    return 0;\n}"
+    },
+    {
+      "type": "p",
+      "text": "上面的 enum 是我們自己編號的教學版。真正的 FreeRTOS（V10+）在 `task.h` 裡定義的是 `eTaskState`，編號是 `eRunning=0, eReady=1, eBlocked=2, eSuspended=3, eDeleted=4, eInvalid=5`，你可以用 `eTaskGetState()` 這個函式即時查詢某個 Task 現在的狀態——概念完全一樣，只是編號順序不同，別背混了。"
+    },
+    {
+      "type": "code",
+      "variant": "neutral",
+      "title": "🔍 真實 API：用 eTaskGetState() 查詢別的 Task 狀態",
+      "code": "#include \"FreeRTOS.h\"\n#include \"task.h\"\n\nTaskHandle_t xLedHandle;  /* 建立 led_task 時存下的把手 */\n\nvoid vMonitorTask(void *pvParameters)\n{\n    for (;;) {\n        /* FreeRTOS 內建 enum：eRunning=0, eReady=1,\n           eBlocked=2, eSuspended=3, eDeleted=4 */\n        eTaskState xState = eTaskGetState(xLedHandle);\n\n        switch (xState) {\n            case eBlocked:\n                printf(\"led_task 正在 Blocked，0%% CPU\\n\");\n                break;\n            case eReady:\n                printf(\"led_task 在 Ready 列表排隊\\n\");\n                break;\n            case eSuspended:\n                printf(\"led_task 被凍結了！\\n\");\n                break;\n            default:\n                break;\n        }\n        vTaskDelay(pdMS_TO_TICKS(500)); /* 自己也去睡 500ms */\n    }\n}"
+    },
+    {
+      "type": "h3",
+      "text": "狀態轉換圖：鐵則——Blocked 不能直接變 Running！"
+    },
+    {
+      "type": "diagram",
+      "title": "五種狀態的轉換圖（箭頭標註觸發的函式）",
+      "text": "            xTaskCreate()\n                 |\n                 v\n  +----------> [Ready] <----------------+\n  |               |                     |\n  |  preempted    |  scheduler picks    |  event or\n  |               v                     |  timeout\n  +----------- [Running] ------------> [Blocked]\n                  |         vTaskDelay()\n                  |         xQueueReceive(逾時)\n                  |         xSemaphoreTake(逾時)\n                  |\n                  |  vTaskSuspend()\n                  v\n            [Suspended] --vTaskResume()--> [Ready]\n\n  vTaskSuspend(): Ready/Blocked 的 Task 也能被凍結 --> [Suspended]\n  vTaskDelete() : 任何狀態（含 Suspended）--> [Deleted]"
+    },
+    {
+      "type": "warn",
+      "title": "⚠️ 常見陷阱：以為事件發生後 Task 會「立刻執行」",
+      "text": "鐵則：**Blocked 不能直接變 Running，必須 Blocked → Ready → Running**。事件發生（佇列來資料、Semaphore 被 give、延遲時間到）只做一件事：把 Task 從等待清單搬回 **Ready 列表**。要不要「馬上跑」，還得看它是不是 Ready 列表中優先權最高的那一個。例如優先權 1 的 Task 醒來時，若優先權 3 的 Task 正在 Running，它就得乖乖在 Ready 排隊——可能等 1ms，也可能等 500ms。狀態圖上根本沒有 Blocked → Running 這條箭頭！"
+    },
+    {
+      "type": "list",
+      "items": [
+        "進入 **Blocked** 的函式：`vTaskDelay(pdMS_TO_TICKS(1000))`、`xQueueReceive(xQ, &v, pdMS_TO_TICKS(100))`（佇列空且逾時 > 0）、`xSemaphoreTake(xSem, portMAX_DELAY)`（拿不到時）。",
+        "**Blocked → Ready**：等的事件發生了（資料進佇列、Semaphore 被 give），或逾時時間到（tick 中斷負責檢查）。",
+        "**Ready → Running**：排程器從 Ready 列表挑出優先權最高的 Task。",
+        "**Running → Ready**：被更高優先權的 Task 搶佔（preemption），或同優先權輪流（time slicing）。",
+        "進入 **Suspended**：任何人呼叫 `vTaskSuspend(handle)`，傳 `NULL` 就是凍結自己。唯一出口：`vTaskResume(handle)`（中斷中用 `xTaskResumeFromISR()`）。",
+        "進入 **Deleted**：`vTaskDelete(handle)`，傳 `NULL` 就是刪除自己。之後由 idle task 回收記憶體。"
+      ]
+    },
+    {
+      "type": "compare",
+      "title": "Blocked vs Suspended：長得像，差很大",
+      "headers": ["比較項目", "Blocked", "Suspended"],
+      "rows": [
+        ["怎麼進入？", "自己呼叫 vTaskDelay() / xQueueReceive() / xSemaphoreTake()", "任何人呼叫 vTaskSuspend()（含凍結自己）"],
+        ["有沒有逾時鬧鐘？", "有！最多等 100ms 就是 100ms，時間到自動醒", "沒有！沒人 resume 就睡到天荒地老"],
+        ["事件能叫醒它嗎？", "能，例如佇列來資料就醒", "不能，give 一萬次 Semaphore 也叫不醒"],
+        ["醒來後去哪裡？", "回 Ready 列表排隊", "回 Ready 列表排隊（這點一樣）"],
+        ["唯一喚醒方式", "事件發生 或 逾時", "只有 vTaskResume() / xTaskResumeFromISR()"],
+        ["診所類比", "回家等電話，還設了鬧鐘", "掛號被凍結，只有櫃檯能解除"]
+      ]
+    },
+    {
+      "type": "warn",
+      "title": "⚠️ 常見陷阱：Suspended 不會自己醒來",
+      "text": "很多初學者把 `vTaskSuspend(NULL)` 當成另一種 `vTaskDelay()` 來用——大錯！**Suspended 沒有逾時機制**：不會因為過了 1000ms 醒來，不會因為佇列來資料醒來，也不會因為 Semaphore 被 give 醒來。如果整個系統裡沒有任何程式呼叫 `vTaskResume()`，這個 Task 就永遠消失在排程之外。這是 Blocked 和 Suspended 最關鍵的差異，也是面試最愛考的題目。"
+    },
+    {
+      "type": "h3",
+      "text": "單核心：任一時刻只有 1 個 Running"
+    },
+    {
+      "type": "p",
+      "text": "單核心 CPU 只有一組暫存器、一條執行流，所以**任一瞬間最多只有 1 個 Task 處於 Running**——就算你建立了 10 個 Task、它們全部都 Ready，也只有優先權最高的那一個真正在跑。所謂「多工」其實是排程器以毫秒等級快速切換（例如每 1ms 一次 tick 中斷就是一次檢查機會），快到人類覺得它們「同時」在動。另外別忘了系統裡永遠有一個優先權 0 的 **IDLE task**：當所有你寫的 Task 都在 Blocked 時，就是它在跑，所以 Running 的數量永遠是 1，不會是 0。"
+    },
+    {
+      "type": "h3",
+      "text": "完整範例：兩個 Task 交替執行"
+    },
+    {
+      "type": "code",
+      "variant": "good",
+      "title": "✅ 正確：高優先權負責閃燈、低優先權撿空檔做運算",
+      "code": "#include \"FreeRTOS.h\"\n#include \"task.h\"\n#include <stdio.h>\n\n/* led_task：優先權 2（高），每 1000ms 閃一次 */\nvoid vLedTask(void *pvParameters)\n{\n    for (;;) {\n        printf(\"[LED] 閃！\\n\");\n        /* Running -> Blocked，睡 1000 個 tick（1ms/tick） */\n        vTaskDelay(pdMS_TO_TICKS(1000));\n    }\n}\n\n/* work_task：優先權 1（低），有 CPU 空檔就一直算 */\nvoid vWorkTask(void *pvParameters)\n{\n    uint32_t ulCount = 0;\n    for (;;) {\n        ulCount++;   /* 撿 led_task 睡覺時的 CPU 空檔 */\n        if ((ulCount % 1000000UL) == 0UL) {\n            printf(\"[WORK] 算到 %lu\\n\", (unsigned long)ulCount);\n        }\n    }\n}\n\nint main(void)\n{\n    xTaskCreate(vLedTask,  \"led\",  128, NULL, 2, NULL);\n    xTaskCreate(vWorkTask, \"work\", 128, NULL, 1, NULL);\n    vTaskStartScheduler();  /* 交給排程器，永不返回 */\n    for (;;);\n}"
+    },
+    {
+      "type": "timeline",
+      "title": "逐毫秒追蹤：兩個 Task 的狀態變化",
+      "rows": [
+        { "t": "0ms", "event": "排程器啟動：led_task(優先權2) 與 work_task(優先權1) 都在 Ready。排程器挑最高 → led_task Ready → Running" },
+        { "t": "0ms", "event": "led_task 印出 [LED] 閃！，呼叫 vTaskDelay(1000ms) → Running → Blocked（進入延遲清單，要睡 1000 個 tick）" },
+        { "t": "0ms", "event": "Ready 列表剩 work_task 與 IDLE → work_task Ready → Running，開始累加 ulCount" },
+        { "t": "1ms", "event": "tick 中斷 #1：檢查延遲清單，led_task 還要睡 999 個 tick，沒有人變 Ready → work_task 繼續 Running" },
+        { "t": "500ms", "event": "work_task 仍在 Running；led_task 仍在 Blocked——不在 Ready 列表，0% CPU" },
+        { "t": "1000ms", "event": "tick 中斷 #1000：led_task 睡滿 1000 個 tick → Blocked → Ready（注意：先回 Ready，不是直接 Running！）" },
+        { "t": "1000ms", "event": "排程器比較 Ready 列表：led_task(2) > work_task(1) → work_task 被搶佔 Running → Ready；led_task Ready → Running" },
+        { "t": "1001ms", "event": "led_task 印完又呼叫 vTaskDelay(1000ms) → Blocked；work_task Ready → Running，繼續累加" },
+        { "t": "2000ms", "event": "tick 中斷 #2000：同樣的循環再來一次——led_task 每 1 秒只佔用不到 1ms 的 CPU，其餘 999ms 都讓給 work_task" }
+      ]
+    },
+    {
+      "type": "h3",
+      "text": "Ready 列表：排程器的候選名單"
+    },
+    {
+      "type": "p",
+      "text": "排程器不是「掃描所有 Task」，它只看一份名單：**Ready 列表**（原始碼裡的 `pxReadyTasksLists[]`，依優先權分層的陣列）。每次要換人時，它從最高優先權那層開始找，找到第一個非空的層就挑那裡的 Task 上場；同一層有多個 Task 則每個 tick 輪流（time slicing）。重點來了：**Blocked 和 Suspended 的 Task 根本不在這份名單上**，排程器連看都不會看到它們——所以一個在 Blocked 等佇列的 Task 佔用的 CPU 是精確的 **0%**，這就是 RTOS 又省電又即時的祕密。"
+    },
+    {
+      "type": "diagram",
+      "title": "Ready 列表 vs 名單外的世界",
+      "text": "排程器的候選名單（Ready 列表，依優先權分層）\n\n  優先權 3: (空)\n  優先權 2: [led_task]   <-- 最高，獲選 Running\n  優先權 1: [work_task]  <-- 排隊中（Ready）\n  優先權 0: [IDLE]       <-- 沒人可跑時墊底\n\n不在名單上（排程器完全看不到，0% CPU）：\n\n  Blocked  : [uart_task 等佇列資料]\n  Blocked  : [sensor_task 睡到 tick=1000]\n  Suspended: [log_task 等 vTaskResume()]"
+    },
+    {
+      "type": "code",
+      "variant": "bad",
+      "title": "❌ 錯誤：忙等（busy-waiting）——人在 Ready/Running，燒掉 100% CPU",
+      "code": "/* ❌ 高優先權 Task 用 while 空轉等旗標 */\nvolatile int g_flag = 0;\n\nvoid vBadWaitTask(void *pvParameters)   /* 優先權 3 */\n{\n    for (;;) {\n        /* 空轉期間它一直是 Running：\n           永遠留在 Ready 列表最高層，\n           優先權 1、2 的 Task 一毫秒都分不到（餓死） */\n        while (g_flag == 0) {\n            /* 什麼都沒做，卻燒掉 100% CPU */\n        }\n        g_flag = 0;\n        printf(\"收到事件！\\n\");\n    }\n}"
+    },
+    {
+      "type": "code",
+      "variant": "good",
+      "title": "✅ 正確：用 Semaphore 等事件——等不到就進 Blocked，0% CPU",
+      "code": "/* ✅ 等不到就 Blocked，讓出 CPU */\nSemaphoreHandle_t xEventSem;\n\nvoid vGoodWaitTask(void *pvParameters)  /* 優先權 3 */\n{\n    for (;;) {\n        /* portMAX_DELAY = 無限期等待。\n           拿不到 → Running → Blocked（離開 Ready 列表）\n           被 give → Blocked → Ready → Running */\n        if (xSemaphoreTake(xEventSem, portMAX_DELAY) == pdTRUE) {\n            printf(\"收到事件！\\n\");\n        }\n        /* 等待期間 CPU 100% 讓給低優先權 Task 和 IDLE */\n    }\n}"
+    },
+    {
+      "type": "tip",
+      "title": "💡 記住",
+      "text": "一句口訣背下來：「**自願等待是 Blocked（有鬧鐘），外力凍結是 Suspended（沒鬧鐘）；所有醒來的路都先回 Ready 排隊，能不能 Running 由排程器說了算**。」再加一條：單核心任一時刻 Running 恆等於 1（最差情況是 IDLE task 在跑）。"
+    },
+    {
+      "type": "interview",
+      "q": "請用 30 秒說明 FreeRTOS 的五種 Task 狀態，以及 Blocked 和 Suspended 的差別。",
+      "a": "FreeRTOS 的 Task 有五種狀態：Running 是正在使用 CPU 的那一個，單核心上任一時刻只有 1 個；Ready 是隨時能跑、正在 Ready 列表排隊等 CPU；Blocked 是在等事件或等時間，例如呼叫 vTaskDelay() 或帶逾時的 xQueueReceive()，等待期間不在 Ready 列表、完全不佔 CPU；Suspended 是被 vTaskSuspend() 凍結，沒有逾時機制，只有 vTaskResume() 能把它救回 Ready；Deleted 是被 vTaskDelete() 刪除、等 idle task 回收記憶體。最重要的鐵則是：Blocked 的 Task 醒來一定先回 Ready，再由排程器從 Ready 列表挑優先權最高的變成 Running，絕不可能從 Blocked 直接跳到 Running。而 Blocked 和 Suspended 的關鍵差別在於：Blocked 有鬧鐘，事件發生或逾時會自動醒；Suspended 沒有鬧鐘，事件也叫不醒，只能靠別人 resume。"
+    }
+  ],
+  "questions": [
+    {
+      "q": "一個 Task 呼叫 `vTaskDelay(pdMS_TO_TICKS(500))` 之後，它會立刻進入哪個狀態？",
+      "options": [
+        "Ready，因為它沒做錯事，隨時準備好再被排程器挑中執行",
+        "Suspended，暫停 500ms 後由排程器自動 resume",
+        "Blocked，時間到才回 Ready",
+        "Deleted，500ms 後排程器重新建立它"
+      ],
+      "answer": 2,
+      "explain": "詳解：`vTaskDelay()` 是「自願等待、而且設了鬧鐘」的典型例子，所以 Task 進入 **Blocked**，被放進延遲清單，若 tick 週期是 1ms 就睡 500 個 tick，期間完全不佔 CPU。500ms 到時由 tick 中斷把它移回 Ready 列表（注意是 Ready，不是直接 Running）。選 Ready 的錯在於：Ready 是「能跑但在排隊」，而 delay 中的 Task 根本不想跑、也不在 Ready 列表。選 Suspended 的錯在於：Suspended 只能由 `vTaskSuspend()` 造成，而且沒有 500ms 自動醒來這回事。選 Deleted 更是無關：只有 `vTaskDelete()` 會刪除 Task，delay 絕不會。"
+    },
+    {
+      "q": "在單核心 CPU 上跑 FreeRTOS，同一個瞬間最多有幾個 Task 處於 Running 狀態？",
+      "options": [
+        "1 個",
+        "0 個（中斷發生時沒有 Task 在跑）",
+        "等於系統中 Task 的總數",
+        "等於優先權的層數（例如 configMAX_PRIORITIES = 5 就是 5 個）"
+      ],
+      "answer": 0,
+      "explain": "詳解：單核心 CPU 只有一組暫存器、一條執行流，所以任一瞬間**最多只有 1 個** Task 是 Running——就算 10 個 Task 全部 Ready，也只有優先權最高的那個真正在跑，其他 9 個都在 Ready 列表排隊。多工的錯覺來自排程器高速切換：每 1ms 一次 tick 中斷就是一次換人的機會。「0 個」不對，因為排程器啟動後永遠有 Task 在跑，最差情況也是優先權 0 的 IDLE task；中斷只是短暫打斷，被中斷的 Task 在邏輯上仍是 Running。「等於 Task 總數」和「等於優先權層數」都是把 Ready（可以跑）和 Running（正在跑）搞混了。"
+    },
+    {
+      "q": "一個因為 `xQueueReceive()` 而 Blocked 的 Task，等到的資料終於進入佇列了。此時它「立刻」變成什麼狀態？",
+      "options": [
+        "Running，因為事件發生就馬上執行",
+        "維持 Blocked，直到排程器下次 tick 才處理",
+        "Suspended，等排程器 resume 它",
+        "Ready，能不能 Running 還要看優先權"
+      ],
+      "answer": 3,
+      "explain": "詳解：這就是本章鐵則——**Blocked → Ready → Running，沒有捷徑**。資料進入佇列時，核心只做一件事：把這個 Task 從等待清單搬回 Ready 列表；接下來排程器比較 Ready 列表中所有 Task 的優先權，它是最高的才會馬上被切換成 Running（這種情況 Ready 可能只停留幾微秒），否則就得排隊。選 Running 的錯在於狀態圖上根本沒有 Blocked → Running 這條箭頭：假設它優先權 1，而優先權 3 的 Task 正在跑，它可能要在 Ready 等上幾百毫秒。「維持 Blocked」不對：喚醒不需要等下一個 tick，give/send 的當下就會搬回 Ready。「Suspended」則完全是另一條路，只跟 `vTaskSuspend()` 有關。"
+    },
+    {
+      "q": "以下程式印出什麼？",
+      "code": "#include <stdio.h>\n\ntypedef enum {\n    READY = 0, BLOCKED = 1, RUNNING = 2,\n    SUSPENDED = 3, DELETED = 4\n} TaskState_t;\n\nconst char *Name(TaskState_t s)\n{\n    switch (s) {\n        case READY:     return \"Ready\";\n        case BLOCKED:   return \"Blocked\";\n        case RUNNING:   return \"Running\";\n        case SUSPENDED: return \"Suspended\";\n        default:        return \"Deleted\";\n    }\n}\n\nint main(void)\n{\n    TaskState_t s = (TaskState_t)(1 + 2);\n    printf(\"%d:%s\\n\", s, Name(s));\n    return 0;\n}",
+      "options": [
+        "1:Blocked",
+        "2:Running",
+        "3:Suspended",
+        "4:Deleted"
+      ],
+      "answer": 2,
+      "explain": "詳解：`1 + 2 = 3`，而這個 enum 裡 `SUSPENDED = 3`，所以 `s` 的值是 3，`switch` 走到 `case SUSPENDED` 回傳字串 \"Suspended\"，印出 **`3:Suspended`**。選 1:Blocked 的人只看到 `1`、選 2:Running 的人只看到 `2`，都忘了先做加法；選 4:Deleted 的人可能以為 3+1 或以為會掉進 `default`。這題同時提醒你：enum 在 C 裡本質就是整數，所以才能做加法——也因此我們的教學版編號（RUNNING=2）和 FreeRTOS 真正的 `eTaskState`（eRunning=0、eBlocked=2）數字不同，寫程式時要用名稱而不是硬背數字。"
+    },
+    {
+      "q": "一個 Task 被 `vTaskSuspend()` 凍結之後，下列哪一件事能讓它回到 Ready 狀態？",
+      "options": [
+        "等預設的 1000ms 逾時時間一到，就會自動醒來回到 Ready",
+        "別的 Task 或 ISR 呼叫 vTaskResume() 系列 API",
+        "它先前在等的那個佇列終於收到一筆資料",
+        "下一次 tick 中斷掃描清單時順便把它撿回 Ready"
+      ],
+      "answer": 1,
+      "explain": "詳解：**Suspended 的唯一出口就是 `vTaskResume()`**（在中斷服務常式中則用 `xTaskResumeFromISR()`），resume 之後它回到 Ready 列表排隊。這正是 Suspended 和 Blocked 的關鍵差異：Blocked 有「鬧鐘」——逾時到或事件發生會自動醒；Suspended 完全沒有鬧鐘。所以「等 1000ms 自動醒」錯：Suspended 沒有逾時機制，等一萬年也不會自己醒。「佇列收到資料」錯：事件只能喚醒「因等該事件而 Blocked」的 Task，對 Suspended 的 Task 毫無作用。「tick 中斷」錯：tick 中斷只檢查延遲清單裡 Blocked 的 Task，Suspended 的 Task 根本不在那份清單上。"
+    },
+    {
+      "q": "vBadWaitTask 的優先權是 3，系統中另有一個優先權 1 的 work_task。執行後會發生什麼事？",
+      "code": "volatile int g_flag = 0;\n\nvoid vBadWaitTask(void *pvParameters)   /* 優先權 3 */\n{\n    for (;;) {\n        while (g_flag == 0) {\n            /* 空轉等旗標 */\n        }\n        g_flag = 0;\n        printf(\"收到事件！\\n\");\n    }\n}",
+      "options": [
+        "g_flag 變 1 之前，兩個 Task 靠時間片輪轉公平地輪流執行",
+        "while 空轉等待期間，排程器會把 vBadWaitTask 自動切到 Blocked 讓出 CPU",
+        "FreeRTOS 偵測到它長時間空轉，會像桌面 OS 一樣自動降低它的優先權",
+        "vBadWaitTask 一直霸佔 CPU，work_task 餓死"
+      ],
+      "answer": 3,
+      "explain": "詳解：忙等（busy-waiting）期間，vBadWaitTask 從頭到尾都是 **Running（或 Ready）**，從來沒有進入 Blocked、從來沒有離開 Ready 列表；在固定優先權的搶佔式排程下，排程器每次都從 Ready 列表挑最高優先權，優先權 3 永遠壓著優先權 1，所以 work_task 一毫秒都分不到，這叫「餓死（starvation）」。「公平輪流」錯：round-robin 輪流只發生在**同優先權**之間，3 對 1 沒有公平可言。「自動進入 Blocked」錯：只有呼叫 `vTaskDelay()`、`xQueueReceive()` 這類 API 才會進 Blocked，`while` 迴圈本身不會。「自動降低優先權」錯：FreeRTOS 用的是固定優先權排程，不會像某些桌面作業系統那樣做動態調整。正確解法是改用 Semaphore：拿不到就 Blocked，CPU 使用率從 100% 降到 0%。"
+    },
+    {
+      "q": "led_task（優先權 2）每次印完就呼叫 `vTaskDelay(pdMS_TO_TICKS(1000))`；work_task（優先權 1）是無限迴圈一直運算。系統從 0ms 開始跑，請問 t = 500ms 這個瞬間，誰在 Running？",
+      "options": [
+        "work_task",
+        "led_task",
+        "IDLE task",
+        "兩者以每 1ms 輪流各跑一半"
+      ],
+      "answer": 0,
+      "explain": "詳解：0ms 時兩個都 Ready，排程器挑優先權 2 的 led_task 先跑，但它印完馬上呼叫 `vTaskDelay(1000ms)` 進入 **Blocked**（要睡到 t=1000ms）；於是 Ready 列表只剩 work_task 和 IDLE，work_task（優先權 1）當選 Running。整段 0ms～1000ms 之間 led_task 都在 Blocked、不佔任何 CPU，所以 **t=500ms 時是 work_task 在 Running**。選 led_task 的錯在忘了它正在睡；選 IDLE 的錯在 work_task 是無限迴圈、永遠 Ready，輪不到優先權 0 的 IDLE；「每 1ms 輪流」錯在 time slicing 只發生於**同優先權**之間，而且 led_task 在 Blocked 根本不在輪流名單裡。",
+      "explainDiagram": "0ms    led(2) Running -> vTaskDelay -> Blocked\n0ms    work(1) Ready -> Running\n1ms    tick#1: led 還要睡 999 tick\n500ms  work Running / led Blocked   <-- 本題答案\n1000ms tick#1000: led Blocked -> Ready -> 搶佔\n1000ms work Running -> Ready; led Ready -> Running"
+    },
+    {
+      "q": "FreeRTOS 的排程器要挑選下一個執行的 Task 時，它是從哪裡挑？依什麼規則？",
+      "options": [
+        "從所有 Task（含 Blocked、Suspended）中挑等待最久的",
+        "只從 Ready 列表挑，選優先權最高的那一個",
+        "從 Blocked 清單挑最快要逾時的",
+        "隨機挑一個，以確保公平"
+      ],
+      "answer": 1,
+      "explain": "詳解：排程器只看 **Ready 列表**（原始碼中的 `pxReadyTasksLists[]`，依優先權分層），從最高優先權層往下找，第一個非空的層就是贏家；同一層有多個 Task 時才用 round-robin 每個 tick 輪流。這個設計的重點是：**Blocked 和 Suspended 的 Task 根本不在 Ready 列表上**，排程器連看都看不到它們，所以一個等佇列的 Task 佔用的 CPU 是精確的 0%，喚醒與排程的成本也和「系統總共有幾個 Task」無關。「從所有 Task 挑」錯在把名單搞錯了；「從 Blocked 清單挑」錯在 Blocked 清單是 tick 中斷用來檢查逾時的，不是排程用的；「隨機挑」則違反 RTOS 的即時性——高優先權必須永遠先跑，行為要可預測。"
+    },
+    {
+      "q": "假設佇列目前是空的、Semaphore 目前拿不到。下列哪一個呼叫會讓 Task 進入 **Suspended** 而不是 Blocked？",
+      "options": [
+        "vTaskDelay(pdMS_TO_TICKS(10))",
+        "xQueueReceive(xQueue, &value, pdMS_TO_TICKS(100))",
+        "vTaskSuspend(NULL)",
+        "xSemaphoreTake(xSem, portMAX_DELAY)"
+      ],
+      "answer": 2,
+      "explain": "詳解：`vTaskSuspend(NULL)` 的意思是「凍結自己」，Task 直接進入 **Suspended**——沒有逾時、沒有事件能喚醒，只有 `vTaskResume()` 能救。其他三個都是「自願等待」型 API，進的是 **Blocked**：`vTaskDelay(10ms)` 睡 10 個 tick 後自動回 Ready；`xQueueReceive(..., 100ms)` 在佇列空時最多等 100ms，資料到或逾時就醒；`xSemaphoreTake(..., portMAX_DELAY)` 雖然是無限期等待、看起來也像「永遠睡」，但它仍是 Blocked——只要有人 give 這個 Semaphore 它就立刻回 Ready，這和「give 一萬次也叫不醒」的 Suspended 有本質差別。判斷口訣：帶逾時參數、等事件的是 Blocked；被 suspend 的才是 Suspended。"
+    },
+    {
+      "q": "工程師想讓 vSensorTask「睡到按鈕中斷發生才醒來」，寫了以下程式。按下按鈕觸發中斷後，vSensorTask 會怎樣？",
+      "code": "void vSensorTask(void *pvParameters)\n{\n    for (;;) {\n        vTaskSuspend(NULL);          /* 想「睡到有資料」 */\n        xSemaphoreTake(xDataSem, 0);\n        ReadSensor();\n    }\n}\n\n/* 按鈕的中斷服務常式（ISR） */\nvoid EXTI0_IRQHandler(void)\n{\n    BaseType_t xWoken = pdFALSE;\n    xSemaphoreGiveFromISR(xDataSem, &xWoken); /* 只有 give */\n    portYIELD_FROM_ISR(xWoken);\n}",
+      "options": [
+        "被 give 喚醒，正常醒來並執行 ReadSensor() 讀取資料",
+        "永遠卡在 Suspended，give 叫不醒它",
+        "撐過預設的 1000ms Suspend 逾時之後自動醒來",
+        "編譯錯誤：ISR 裡不能呼叫 FreeRTOS API"
+      ],
+      "answer": 1,
+      "explain": "詳解：`vTaskSuspend(NULL)` 讓 Task 進入 **Suspended**，而 Suspended 的唯一出口是 `vTaskResume()` / `xTaskResumeFromISR()`——ISR 裡只做了 `xSemaphoreGiveFromISR()`，Semaphore 的計數確實加了 1，但**事件只能喚醒「因 xSemaphoreTake 而 Blocked」的 Task**，對 Suspended 的 Task 完全無效，所以 vSensorTask 永遠卡死。「1000ms 逾時」錯：Suspended 沒有任何逾時機制。「編譯錯誤」錯：`xSemaphoreGiveFromISR()` 正是設計給 ISR 用的合法 API。正確寫法是讓 Task 用 `xSemaphoreTake(xDataSem, portMAX_DELAY)` 進入 Blocked 等事件，ISR give 之後它就會 Blocked → Ready → Running。",
+      "explainCode": "/* ✅ 正確：用 Blocked 等事件，ISR give 就能喚醒 */\nvoid vSensorTask(void *pvParameters)\n{\n    for (;;) {\n        /* 拿不到 -> Blocked（0% CPU），\n           ISR give -> Blocked -> Ready -> Running */\n        if (xSemaphoreTake(xDataSem, portMAX_DELAY) == pdTRUE) {\n            ReadSensor();\n        }\n    }\n}"
+    },
+    {
+      "q": "優先權 1 的 work_task 正在 Running。此時 tick 中斷發現優先權 2 的 led_task 延遲時間到了，把它從 Blocked 移回 Ready。接下來會發生什麼？（configUSE_PREEMPTION = 1）",
+      "options": [
+        "立刻搶佔：led_task 變 Running，work_task 退回 Ready",
+        "work_task 繼續跑，直到它自己呼叫 vTaskDelay() 才換人",
+        "led_task 直接從 Blocked 跳到 Running，不經過 Ready",
+        "兩個 Task 同時處於 Running，各用一半的 CPU 時間"
+      ],
+      "answer": 0,
+      "explain": "詳解：開啟搶佔（`configUSE_PREEMPTION = 1`，預設值）時，只要有**更高優先權**的 Task 進入 Ready，排程器就在當下（這次 tick 中斷返回前）進行 context switch（情境切換）：work_task 被搶佔，狀態 Running → Ready（注意它沒做錯任何事，只是被插隊，所以回 Ready 排隊而不是 Blocked）；led_task 則 Ready → Running。「等它自己讓出」描述的是合作式排程（`configUSE_PREEMPTION = 0`）的行為，不是預設情況。「直接 Blocked → Running」違反鐵則：led_task 確實經過了 Ready，只是停留時間短到可能只有幾微秒，但狀態機上這一步絕不可省略。「同時 Running」在單核心上不可能，任一瞬間 Running 恆為 1 個。"
+    },
+    {
+      "q": "Task 呼叫 `xQueueReceive(xQueue, &data, pdMS_TO_TICKS(100))` 時佇列是空的，而且接下來 100ms 內都沒有資料進來。這段期間與結束後，Task 的狀態變化與回傳值為何？（tick 週期 1ms）",
+      "options": [
+        "一直 Running 空轉 100ms 反覆檢查佇列，最後回傳 pdTRUE",
+        "Suspended 100ms，被 vTaskResume() 喚醒後回傳 pdTRUE",
+        "進入 Blocked 後永遠不醒：佇列始終沒有資料，就永遠等下去",
+        "Blocked 100 tick 後逾時回 Ready，回傳 pdFALSE"
+      ],
+      "answer": 3,
+      "explain": "詳解：佇列空且逾時參數是 100ms（= 100 個 tick），所以 Task 進入 **Blocked**，這 100ms 完全不佔 CPU。第 100 個 tick 中斷發現它逾時，把它移回 **Ready**，等排程器挑中它變回 **Running** 後，`xQueueReceive()` 回傳 **pdFALSE**（等同 `errQUEUE_EMPTY`），告訴你「醒了，但沒拿到資料」——所以呼叫後一定要檢查回傳值，不能假設 data 有效。「空轉 100ms」錯：那是 busy-waiting，FreeRTOS 的等待 API 是用 Blocked 實作的。「Suspended」錯：只有 `vTaskSuspend()` 會進 Suspended，逾時等待走的是 Blocked 這條路。「永遠不醒」描述的是 `portMAX_DELAY`（無限期等待）的行為，而本題明確給了 100ms 的鬧鐘，時間到必定醒來。",
+      "explainDiagram": "0ms    xQueueReceive(逾時100ms), 佇列空\n       Running -> Blocked（進等待清單）\n1~99ms Blocked：不在 Ready 列表, 0% CPU\n100ms  tick#100: 逾時 -> Blocked -> Ready\n100ms+ 排程器挑中 -> Running\n       xQueueReceive 回傳 pdFALSE（沒資料）"
+    }
+  ]
+}

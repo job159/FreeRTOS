@@ -1,0 +1,351 @@
+{
+  "id": "memory",
+  "num": 3,
+  "title": "記憶體篇：Stack、Heap 與記憶體圖",
+  "subtitle": "搞懂變數到底住在 RAM 的哪一格，九成的詭異當機都有解",
+  "blocks": [
+    {
+      "type": "p",
+      "text": "上一章我們讓好幾個 Task 輪流上場，但你有沒有想過：每個 Task 的變數放在哪裡？`xTaskCreate()` 憑什麼變出一個全新的 Stack？這一章我們拿著手電筒走進 RAM，把 **Stack**、**Heap**、**全域變數** 的位置一格一格看清楚。看懂這張地圖之後，「跑三天才當一次機」這種靈異事件，你就能自己抓出兇手。"
+    },
+    {
+      "type": "h3",
+      "text": "RAM 是一條有編號的走廊"
+    },
+    {
+      "type": "analogy",
+      "title": "🏨 類比：13 萬個房間的旅館走廊",
+      "text": "把 RAM 想成一條超長的旅館走廊：STM32 的 128KB RAM 就是 131072 間小房間排成一排，**每間房只能住 1 個 byte**。每間房門上釘著房號，第一間是 0x20000000，最後一間是 0x2001FFFF。CPU 找資料從來不喊「那個溫度變數在哪」，它只報房號：「把 0x20001DB0 號房的東西拿來」。所謂「位址」就只是房號而已——沒有更神祕的東西了。"
+    },
+    {
+      "type": "p",
+      "text": "以最常見的 STM32 為例：RAM 從低位址 **0x20000000** 開始，128KB = 128 × 1024 = **131072 bytes**，換成十六進位剛好是 `0x20000`。所以最後一間房是 **0x2001FFFF**，再往上一格的界線就是 **0x20020000**。本章接下來出現的每一個位址，都落在這條走廊裡。"
+    },
+    {
+      "type": "diagram",
+      "title": "RAM 走廊圖：128KB 的 STM32",
+      "text": "STM32 的 RAM：一條 131072 間房的走廊\n低位址                              高位址\n0x20000000                      0x2001FFFF\n┌────┬────┬────┬─ ─ ─ ─ ─ ┬────┬────┐\n│ 房 │ 房 │ 房 │共131072間│ 房 │ 房 │\n│ #0 │ #1 │ #2 │1房=1byte │    │末間│\n└────┴────┴────┴─ ─ ─ ─ ─ ┴────┴────┘\n房號就是「位址」，CPU 找資料只認房號\n0x20000000 + 0x20000 = 0x20020000（上界）"
+    },
+    {
+      "type": "h3",
+      "text": "FreeRTOS 的 Heap：開機前就圈好的一塊地"
+    },
+    {
+      "type": "analogy",
+      "title": "🎪 類比：園遊會的操場劃位",
+      "text": "學校辦園遊會前，總務處先圈出一塊 15360 平方公尺的操場——這就是 `configTOTAL_HEAP_SIZE`。heap_4.c 是場地管理員：攤位（Task）來申請，他就從空地劃一塊出去；攤位撤走把地還回來，他會把**相鄰的空地併回一大塊**，下次才租得出大攤位。操場的大小在開學那天（編譯期）就定了，園遊會當天（執行期）絕對不會憑空變大。"
+    },
+    {
+      "type": "code",
+      "variant": "neutral",
+      "title": "FreeRTOS 的 Heap 其實只是一個大陣列",
+      "code": "/* FreeRTOSConfig.h —— Heap 大小在這裡決定 */\n#define configTOTAL_HEAP_SIZE    ( ( size_t ) 15360 )\n\n/* heap_4.c 內部（簡化）——就只是一個全域大陣列： */\nstatic uint8_t ucHeap[ configTOTAL_HEAP_SIZE ];\n\n/* 15360 bytes = 15KB，編譯完就固定，永遠不會變大。\n   pvPortMalloc() = 跟管理員「借」一塊\n   vPortFree()    = 把那一塊「還」回去 */"
+    },
+    {
+      "type": "p",
+      "text": "很多人以為 Heap 是作業系統的魔法，其實在 FreeRTOS 裡它**只是一個全域大陣列** `ucHeap[15360]`，跟你宣告 `int scores[100];` 沒有本質差別。heap_4.c 提供 `pvPortMalloc()`（借）和 `vPortFree()`（還）來管理這個陣列，並在每塊借出去的記憶體前面偷偷加一個 **8 bytes 的管理標頭**，記錄「這塊多大、下一塊空地在哪」。"
+    },
+    {
+      "type": "h3",
+      "text": "動態建立：xTaskCreate() 跟 Heap 借房間"
+    },
+    {
+      "type": "code",
+      "variant": "good",
+      "title": "✅ 正確：動態建立一個 LED 閃爍 Task",
+      "code": "#include \"FreeRTOS.h\"\n#include \"task.h\"\n\nvoid vBlinkTask( void *pvParameters )\n{\n    for( ;; )\n    {\n        HAL_GPIO_TogglePin( GPIOA, GPIO_PIN_5 );\n        vTaskDelay( pdMS_TO_TICKS( 500 ) );\n    }\n}\n\nint main( void )\n{\n    /* 第三個參數 128 的單位是「word」（1 word = 4 bytes），\n       所以 Stack 實際大小 = 128 x 4 = 512 bytes */\n    xTaskCreate( vBlinkTask,   /* Task 函式 */\n                 \"Blink\",      /* 名字（除錯用） */\n                 128,          /* Stack 深度：128 words */\n                 NULL,         /* 不傳參數 */\n                 1,            /* 優先權 1 */\n                 NULL );       /* 不需要 handle */\n\n    vTaskStartScheduler();     /* 交棒給排程器，永不返回 */\n    for( ;; );\n}"
+    },
+    {
+      "type": "p",
+      "text": "呼叫 `xTaskCreate()` 的那一瞬間，FreeRTOS 在幕後做了**兩次** `pvPortMalloc()`：先借 **512 bytes** 當 Task Stack（128 words × 4 bytes），再借約 **92 bytes** 放 **TCB**（Task Control Block，Task 的身分證：記錄名字、優先權、Stack 頂端位置等）。在 Cortex-M 上的順序是**先 Stack、後 TCB**，所以 Stack 會拿到比較低的位址。加上兩個 8 bytes 管理標頭，這個 Task 總共向 Heap 借走約 **620 bytes**。"
+    },
+    {
+      "type": "diagram",
+      "title": "xTaskCreate 之後，Heap 內部長這樣",
+      "text": "ucHeap[15360] 佔 0x20000200 ~ 0x20003DFF\n\n0x20003DFF ┌────────────────────────┐高位址\n           │ 剩餘可用約14732 bytes  │\n0x20000470 ├────────────────────────┤\n           │ Task1 TCB（92 bytes）  │\n0x20000410 ├────────────────────────┤\n           │ 管理標頭（8 bytes）    │\n0x20000408 ├────────────────────────┤\n           │ Task1 Stack(512 bytes) │\n0x20000208 ├────────────────────────┤\n           │ 管理標頭（8 bytes）    │\n0x20000200 └────────────────────────┘低位址\n  Cortex-M 上先配 Stack（低位）再配 TCB"
+    },
+    {
+      "type": "warn",
+      "title": "⚠️ 常見陷阱：Stack 深度的單位是 word，不是 byte！",
+      "text": "`xTaskCreate()` 的第三個參數填 128，代表 **128 words = 512 bytes**（32 位元 MCU 上 1 word = 4 bytes）。最危險的是搞錯方向：你心想「我要 512 bytes」，自作聰明除以 4 之後又抄錯，填成 32 → 實際只有 128 bytes，跑兩層函式呼叫就溢位。同樣地，`uxTaskGetStackHighWaterMark()` 的回傳值單位也是 word，看到 12 要自己乘 4，才知道只剩 48 bytes。"
+    },
+    {
+      "type": "h3",
+      "text": "靜態建立：xTaskCreateStatic() 自備乾糧"
+    },
+    {
+      "type": "code",
+      "variant": "neutral",
+      "title": "靜態建立：記憶體自己準備，不跟 Heap 借",
+      "code": "#include \"FreeRTOS.h\"\n#include \"task.h\"\n\n/* 這兩個是「全域變數」，連結器把它們排進 .bss 區，\n   編譯完成的那一刻，位址就永遠固定了 */\nstatic StaticTask_t xTaskBuffer;      /* TCB 的家 */\nstatic StackType_t  xStack[ 128 ];    /* 512 bytes 的 Stack */\n\nvoid vBlinkTask( void *pvParameters )\n{\n    for( ;; )\n    {\n        HAL_GPIO_TogglePin( GPIOA, GPIO_PIN_5 );\n        vTaskDelay( pdMS_TO_TICKS( 500 ) );\n    }\n}\n\nint main( void )\n{\n    /* 不跟 Heap 借，用我們自己準備好的兩塊記憶體 */\n    xTaskCreateStatic( vBlinkTask,\n                       \"Blink\",\n                       128,           /* Stack 深度：128 words */\n                       NULL,\n                       1,\n                       xStack,        /* 自備 Stack */\n                       &xTaskBuffer );/* 自備 TCB */\n\n    vTaskStartScheduler();\n    for( ;; );\n}"
+    },
+    {
+      "type": "p",
+      "text": "要使用 `xTaskCreateStatic()`，記得在 FreeRTOSConfig.h 打開 `configSUPPORT_STATIC_ALLOCATION 1`。因為 `xStack` 和 `xTaskBuffer` 是全域變數，連結器在**編譯期**就把它們排進 `.bss` 區（低位址、全域變數的地盤），開機那一刻位址就固定了——不用跟 Heap 借、不可能失敗、永遠不會碎片化。這就是航太與醫療設備規定「只准靜態建立」的原因。"
+    },
+    {
+      "type": "compare",
+      "title": "動態 vs 靜態建立 Task",
+      "headers": ["比較項目", "xTaskCreate（動態）", "xTaskCreateStatic（靜態）"],
+      "rows": [
+        ["記憶體來源", "FreeRTOS Heap（ucHeap 陣列）", "使用者的全域陣列（.bss 區）"],
+        ["位址何時決定", "執行期（pvPortMalloc 當下）", "編譯期（連結時就固定）"],
+        ["可能失敗嗎？", "會！Heap 不夠時回傳 errCOULD_NOT_ALLOCATE_REQUIRED_MEMORY", "不會，編譯過就保證存在"],
+        ["需要的設定", "configSUPPORT_DYNAMIC_ALLOCATION = 1", "configSUPPORT_STATIC_ALLOCATION = 1"],
+        ["適合場景", "一般專案、快速原型", "航太、醫療等高可靠系統"]
+      ]
+    },
+    {
+      "type": "h3",
+      "text": "Stack 太小會怎樣：512 mL 的水壺倒進 564 mL 的水"
+    },
+    {
+      "type": "analogy",
+      "title": "🥤 類比：水壺溢出來，弄濕的是隔壁的桌子",
+      "text": "給 Task 一個 512 mL 的水壺（128 words 的 Stack），結果一口氣倒進 564 mL：`buf[200]` 佔 200、`sprintf()` 自己的工作空間約 300、中斷來時備份暫存器再加 64。多出來的 52 mL 不會消失，它**流到隔壁桌**——覆蓋掉緊鄰的記憶體（可能是另一個 Task 的 TCB 或別人的變數）。最可怕的是：弄濕的當下往往沒事，等鄰居回來用自己的桌子才爆炸，你根本查不到是誰弄的。"
+    },
+    {
+      "type": "code",
+      "variant": "bad",
+      "title": "❌ 錯誤：128 words 的 Stack 塞不下這些東西",
+      "code": "/* Stack 只有 128 words = 512 bytes */\nvoid vLogTask( void *pvParameters )\n{\n    for( ;; )\n    {\n        char buf[ 200 ];   /* 一口氣吃掉 200 bytes！ */\n\n        /* sprintf 自己還需要約 300 bytes 的呼叫框架與\n           工作空間，中斷時備份暫存器再約 64 bytes：\n           200 + 300 + 64 = 564 bytes > 512 bytes → 溢位！ */\n        sprintf( buf, \"temp = %d\\n\", 25 );\n        vTaskDelay( pdMS_TO_TICKS( 1000 ) );\n    }\n}\n\n/* main() 裡： */\nxTaskCreate( vLogTask, \"Log\", 128, NULL, 1, NULL );\n/*                            ^^^ 太小了！ */"
+    },
+    {
+      "type": "diagram",
+      "title": "Stack 溢位：多出來的 52 bytes 蓋掉鄰居",
+      "text": "vLogTask 的 Stack：只有 512 bytes\n0x2001FF80 ┌────────────────────────┐高位址\n           │ 暫存器備份 約 64 bytes │\n           │ char buf[200]          │\n           │ sprintf 工作區約 300 B │\n           │ 合計約 564 bytes……     │\n0x2001FD80 ├─ ─ ─ Stack 底線 ─ ─ ─ ┤\n  越界 52B │ 蓋掉鄰居的記憶體！     │\n           │ → HardFault 或詭異 bug │\n           └────────────────────────┘低位址\n（Cortex-M 的 Stack 由高位址往低位址長）"
+    },
+    {
+      "type": "warn",
+      "title": "⚠️ 常見陷阱：Stack 溢位常常不會立刻當機",
+      "text": "溢位蓋掉的是「鄰居」的資料，所以症狀五花八門：可能立刻 HardFault，也可能是**另一個無辜 Task** 的變數莫名變成怪值、佇列裡冒出不存在的資料、系統跑 3 天才當一次。看到「改了一行不相干的程式碼，bug 就消失／出現」這種靈異現象，第一個嫌疑犯就是 Stack 溢位。開發期記得在 FreeRTOSConfig.h 設 `configCHECK_FOR_STACK_OVERFLOW 2`，讓系統幫你抓。"
+    },
+    {
+      "type": "code",
+      "variant": "good",
+      "title": "✅ 正確：加大 Stack，並用水位計隨時監控",
+      "code": "/* 加大到 256 words = 1024 bytes，並隨時量水位 */\nvoid vLogTask( void *pvParameters )\n{\n    for( ;; )\n    {\n        char buf[ 200 ];\n        sprintf( buf, \"temp = %d\\n\", 25 );\n\n        /* 回傳「歷史最低剩餘量」，單位是 word。\n           例如回傳 80 → 最糟時刻還剩 80 x 4 = 320 bytes，\n           很安全；若回傳 < 16 就該再加大 Stack 了 */\n        UBaseType_t xMark = uxTaskGetStackHighWaterMark( NULL );\n        printf( \"Stack 剩餘水位：%u words\\n\", ( unsigned ) xMark );\n\n        vTaskDelay( pdMS_TO_TICKS( 1000 ) );\n    }\n}\n\n/* main() 裡： */\nxTaskCreate( vLogTask, \"Log\", 256, NULL, 1, NULL );"
+    },
+    {
+      "type": "tip",
+      "title": "💡 記住：High Water Mark 是「歷史最低水位」",
+      "text": "`uxTaskGetStackHighWaterMark(NULL)` 回傳的是這個 Task **從出生到現在，Stack 剩餘量的最小值**（單位 word）。回傳 80 → 最糟時刻還有 320 bytes 緩衝，安心；回傳 12 → 只剩 48 bytes，離溢位一步之遙，快加大。實務做法：開發期讓每個 Task 定時印出水位，出貨前依水位把 Stack 調到「最低水位仍保留約 25%」的大小。"
+    },
+    {
+      "type": "h3",
+      "text": "Task 裡用 malloc：指標在 Stack、資料在 Heap"
+    },
+    {
+      "type": "analogy",
+      "title": "📚 類比：借書單在口袋，書在圖書館",
+      "text": "`pvPortMalloc(100)` 像去圖書館借書：**書（100 bytes 資料）永遠在圖書館的書架上（Heap）**，你手上拿到的只是一張寫著書架編號的借書單（指標 `p`）。借書單收在你自己的口袋（Task 的 Stack，位址 0x2001FF74），單子上寫的編號是 0x20001DB0。`vPortFree(p)` 是「還書」——還的是書架上那 100 bytes，不是把借書單變不見。每天借一本都不還？館藏總共 15360 bytes、每本書 100 bytes，只夠出借約 153 本（15360 ÷ 100 ≈ 153），大約 153 天後就再也借不到了。"
+    },
+    {
+      "type": "code",
+      "variant": "bad",
+      "title": "❌ 錯誤：每圈漏 100 bytes，153 圈後整台當機",
+      "code": "void vSensorTask( void *pvParameters )\n{\n    for( ;; )\n    {\n        /* 每一圈都跟 Heap 借 100 bytes */\n        uint8_t *p = pvPortMalloc( 100 );\n        read_sensor( p );          /* 把感測資料放進去 */\n        send_data( p );            /* 送出去 */\n\n        /* 忘了 vPortFree( p )！這 100 bytes 永遠沒人還 */\n        vTaskDelay( pdMS_TO_TICKS( 1000 ) );\n        /* 下一圈 p 被新位址覆蓋，舊的 100 bytes 變孤兒 */\n    }\n}\n/* Heap 共 15360 bytes：15360 / 100 ≈ 153，\n   理論上第 153 圈（約 153 秒）pvPortMalloc 回傳 NULL；\n   沒檢查 NULL 就寫入 → 整台機器 HardFault 當機 */"
+    },
+    {
+      "type": "timeline",
+      "title": "記憶體漏光倒數：每秒漏 100 bytes 的 Task",
+      "rows": [
+        { "t": "0ms", "event": "vSensorTask Running：第 1 次 pvPortMalloc(100) 成功，回傳 0x20001DB0" },
+        { "t": "1ms", "event": "呼叫 vTaskDelay(1000) → Running → Blocked，讓出 CPU" },
+        { "t": "1000ms", "event": "Blocked → Ready → Running：第 2 次 malloc 回傳 0x20001E20，舊的 100 bytes 再也沒人記得位址，成為孤兒" },
+        { "t": "2000ms", "event": "第 3 次 malloc……從此每 1000ms 穩定漏掉 100 bytes" },
+        { "t": "140000ms", "event": "約第 140 圈：Heap 先被 Task Stack（512B）、TCB（92B）與各 8B 標頭佔掉一部分，實際提前見底" },
+        { "t": "153000ms", "event": "理論極限第 153 圈（15360 ÷ 100 ≈ 153）：pvPortMalloc 回傳 NULL" },
+        { "t": "153001ms", "event": "程式沒檢查 NULL 就寫入 → 對 0x00000000 附近亂寫 → HardFault，整台當機" }
+      ]
+    },
+    {
+      "type": "code",
+      "variant": "good",
+      "title": "✅ 正確：檢查 NULL、用完馬上還",
+      "code": "void vSensorTask( void *pvParameters )\n{\n    for( ;; )\n    {\n        uint8_t *p = pvPortMalloc( 100 );\n\n        if( p != NULL )            /* 借之前先確認有借到！ */\n        {\n            read_sensor( p );\n            send_data( p );\n            vPortFree( p );        /* 用完馬上還！ */\n            p = NULL;              /* 防止誤用已還的記憶體 */\n        }\n        vTaskDelay( pdMS_TO_TICKS( 1000 ) );\n    }\n}\n/* 借 100 → 還 100，跑一萬圈 Heap 也不會變少。\n   heap_4.c 還會把相鄰的空區塊合併，避免碎片化 */"
+    },
+    {
+      "type": "diagram",
+      "title": "指標在 Stack、資料在 Heap",
+      "text": "Task Stack（高位址）        Heap（低位址）\n┌───────────────────┐\n│ 指標變數 p        │\n│ 住在 0x2001FF74   │\n│ 內容 = 0x20001DB0 │───┐\n└───────────────────┘   │順著內容找過去\n                        ▼\n            ┌───────────────────┐\n            │ malloc 借來的     │\n            │ 100 bytes 資料    │\n            │ 住在 0x20001DB0   │\n            └───────────────────┘\nvPortFree(p) 還的是下面那 100 bytes，\n不是把 p 這張「借書單」變不見"
+    },
+    {
+      "type": "tip",
+      "title": "💡 記住：誰借的誰還，配成一對",
+      "text": "每一個 `pvPortMalloc()` 都要有一個對應的 `vPortFree()`，像左右括號一樣成對。三個好習慣：(1) malloc 完**立刻**檢查是不是 NULL；(2) free 完把指標設回 NULL，避免「殭屍指標」；(3) 在迴圈裡借的，就在同一圈還。更進一步：韌體圈的主流做法是**開機時把該借的一次借完，跑起來之後盡量不再 malloc**——執行期零意外。"
+    },
+    {
+      "type": "h3",
+      "text": "把整條走廊攤開：一張圖看懂全部"
+    },
+    {
+      "type": "diagram",
+      "title": "總記憶體圖：128KB RAM 全景",
+      "text": "0x20020000 ┌──────────────────────┐高位址\n           │ main stack（主堆疊） │\n           ├──────────────────────┤\n0x2001FF74→│ Task1 Stack 512bytes │\n           │  區域變數 x = 10     │\n           │  指標 p =0x20001DB0─┼─┐\n           ├──────────────────────┤ │\n           │ Task2 Stack 512bytes │ │\n           ├──────────────────────┤ │\n           │ ……（未使用）……       │ │\n           ├──────────────────────┤ │\n0x20001DB0→│ malloc 的 100 bytes◀┼─┘\n           ├──────────────────────┤\n           │ Task1/Task2 TCB      │\n           │ （各約 92 bytes）    │\n           ├──────────────────────┤\n           │ 全域變數 .data/.bss  │\n0x20000000 └──────────────────────┘低位址\n（概念示意：實際位置由連結器與 heap_4\n  決定，但高低關係與大小數量級正確）"
+    },
+    {
+      "type": "p",
+      "text": "從高位往低位走一遍：最頂端是 `main()` 與中斷使用的 **main stack**；接著是 Task1 的 512 bytes Stack，裡面躺著區域變數 `x = 10` 和指標 `p`（`p` 自己住在 0x2001FF74，內容寫著 0x20001DB0）；再往下是 Task2 的 Stack；中段是 Heap 的地盤，`malloc` 借來的 100 bytes 資料（0x20001DB0）和兩張 TCB 身分證都在這裡；最底層 0x20000000 附近是全域變數（`.data`／`.bss`）。指標 `p` 就像一支從高位址射向低位址的箭——**變數在 Stack、資料在 Heap**，這是本章最重要的一張圖。"
+    },
+    {
+      "type": "list",
+      "items": [
+        "RAM = 有編號的走廊：0x20000000（低位）～ 0x20020000（高位界線），共 131072 間 1-byte 房間",
+        "FreeRTOS Heap = 編譯期就固定的大陣列 ucHeap[15360]，由 heap_4.c 負責借（pvPortMalloc）與還（vPortFree）",
+        "xTaskCreate = 跟 Heap 借 512 bytes Stack + 約 92 bytes TCB；xTaskCreateStatic = 自備 .bss 全域陣列、編譯期就定案",
+        "Stack 深度單位是 word（填的數字 × 4 才是 bytes）；水位用 uxTaskGetStackHighWaterMark() 監控，低於 16 words 就加大",
+        "指標在 Stack、資料在 Heap；每個 malloc 配一個 free，否則每秒漏 100 bytes，約 153 圈後 NULL 等著你"
+      ]
+    },
+    {
+      "type": "interview",
+      "q": "請說明 FreeRTOS 建立一個 Task 時，記憶體是如何配置的？動態與靜態建立有什麼差別、各適合什麼場景？",
+      "a": "呼叫 xTaskCreate() 時，FreeRTOS 會用 pvPortMalloc() 從自己管理的 Heap——也就是 configTOTAL_HEAP_SIZE 定義的一塊靜態陣列，例如 15360 bytes——借出兩塊記憶體：一塊是 Task 專屬的 Stack，例如 128 words 就是 512 bytes，存放區域變數、函式呼叫框架與中斷時的暫存器備份；另一塊是約 92 bytes 的 TCB，記錄 Task 的名字、優先權和 Stack 指標。而 xTaskCreateStatic() 則由使用者自備全域的 StaticTask_t 與 StackType_t 陣列，放在 .bss 區，位址編譯期就確定，不經過 Heap、不可能失敗、也不會碎片化。一般專案用動態版比較方便；航太、醫療這類高可靠系統則規定用靜態版，因為記憶體用量在編譯期就完全可知，執行期不會出現 malloc 失敗的意外。"
+    }
+  ],
+  "questions": [
+    {
+      "q": "STM32 的 RAM 從 0x20000000 開始，總共 128KB。請問 RAM 結束後的「下一個位址」（也就是走廊的上界）是多少？",
+      "options": [
+        "0x20000080",
+        "0x20012800",
+        "0x20020000",
+        "0x20128000"
+      ],
+      "answer": 2,
+      "explain": "128KB = 128 × 1024 = **131072 bytes**，換成十六進位剛好是 `0x20000`，所以 0x20000000 + 0x20000 = **0x20020000**，這是 RAM 之後的第一個位址（最後一間房其實是 0x2001FFFF）。選 `0x20000080` 的人是把 128 當成「bytes」直接加上去，忘了單位是 KB、要先乘 1024。`0x20012800` 和 `0x20128000` 則是把十進位的 128 直接抄進十六進位裡拼出來的——十進位和十六進位不能混著寫，換算時一定要先算出 131072，再轉成 0x20000。",
+      "explainDiagram": "0x20000000 ──共 131072 間房──▶ 0x2001FFFF\n   低位址      (= 0x20000)       高位址\n上界 = 0x20000000 + 0x20000 = 0x20020000"
+    },
+    {
+      "q": "使用 heap_4.c 時，pvPortMalloc() 分出去的記憶體，最初是從哪裡來的？",
+      "options": [
+        "在執行期向底層作業系統（如 Linux）動態申請的虛擬記憶體分頁",
+        "CPU 內部速度最快的快取記憶體（Cache），以求最佳效能",
+        "Flash 程式區後面沒用到的空間，執行時動態抹除再燒錄",
+        "編譯期就配置好的靜態陣列 ucHeap"
+      ],
+      "answer": 3,
+      "explain": "FreeRTOS 的 Heap 一點都不神祕：heap_4.c 裡就宣告了 `static uint8_t ucHeap[ configTOTAL_HEAP_SIZE ];`，例如 15360 bytes，`pvPortMalloc()` 只是在這個陣列裡「劃位子」而已，所以 Heap 的總量在編譯完成那一刻就固定了。MCU 上通常**沒有**底層作業系統、也沒有虛擬記憶體——FreeRTOS 自己就是最底層，所以第一個選項不成立。Cache 是 CPU 加速用的透明硬體，程式不能把它當 Heap 使用；Flash 是存程式碼的唯讀區，執行時寫入需要抹除程序、速度極慢，兩者都不是 Heap 的來源。",
+      "explainCode": "/* heap_4.c 內部（簡化） */\nstatic uint8_t ucHeap[ configTOTAL_HEAP_SIZE ];  /* 15360 bytes */"
+    },
+    {
+      "q": "呼叫 xTaskCreate() 建立一個 Stack 深度 128 words 的 Task 時，FreeRTOS 會用 pvPortMalloc() 從 Heap 借走哪些東西？",
+      "options": [
+        "Task 的程式碼本體：從 Flash 複製一份進 RAM，約 2KB",
+        "512 bytes 的 Stack 加上約 92 bytes 的 TCB",
+        "只有 TCB；Stack 為了省記憶體，直接共用 main stack",
+        "一個內建的訊息 Queue 和一個保護 TCB 用的 Semaphore"
+      ],
+      "answer": 1,
+      "explain": "`xTaskCreate()` 會做兩次 `pvPortMalloc()`：借 128 × 4 = **512 bytes** 當 Task 專屬的 Stack，再借約 **92 bytes** 放 TCB（Task 的身分證），在 Cortex-M 上是先配 Stack、後配 TCB，加上兩個 8 bytes 管理標頭共約 620 bytes。程式碼本體是燒在 **Flash** 裡的，執行時不需要搬進 RAM，更不會佔 Heap。每個 Task 一定有**自己專屬**的 Stack，絕不共用 main stack——不然任務切換時各自的區域變數和暫存器根本沒地方保存。Queue 和 Semaphore 要另外呼叫 `xQueueCreate()` 等函式才會配置，跟建立 Task 無關。"
+    },
+    {
+      "q": "在 32 位元的 STM32 上執行下面這行程式碼，實際配置給這個 Task 的 Stack 是多少 bytes？",
+      "code": "xTaskCreate( vSensorTask, \"Sensor\", 128, NULL, 2, NULL );",
+      "options": [
+        "128 bytes",
+        "256 bytes",
+        "512 bytes",
+        "1024 bytes"
+      ],
+      "answer": 2,
+      "explain": "第三個參數的單位是 **word**（`StackType_t`，在 32 位元 MCU 上是 4 bytes），所以實際 Stack = 128 × 4 = **512 bytes**。這個單位搞錯會出兩種事故：想給 512 bytes 卻直接填 512 → 實際拿到 2048 bytes，白白浪費 4 倍的 Heap；反過來想「省一點」填 32 → 只有 128 bytes，一呼叫 `printf()` 這種吃 Stack 的函式立刻溢位。記憶口訣：**「填的數字 × 4 才是 bytes」**，而且 `uxTaskGetStackHighWaterMark()` 的回傳值也是同樣的 word 單位。"
+    },
+    {
+      "q": "下面的 Task 用 xTaskCreate( vLogTask, \"Log\", 128, NULL, 1, NULL ) 建立（Stack 為 128 words）。執行後最可能發生什麼事？",
+      "code": "void vLogTask( void *pvParameters )\n{\n    for( ;; )\n    {\n        char buf[ 200 ];\n        sprintf( buf, \"temp = %d\\n\", 25 );\n        vTaskDelay( pdMS_TO_TICKS( 1000 ) );\n    }\n}",
+      "options": [
+        "很可能 Stack 溢位：buf 加上 sprintf 的工作空間會超過 512 bytes",
+        "一定正常：buf[200] 只佔 200 bytes，還不到 512 bytes Stack 的一半",
+        "編譯會失敗，Task 裡不能宣告超過 128 bytes 的陣列",
+        "FreeRTOS 執行期偵測到不夠用時，會自動把 Stack 擴大為兩倍"
+      ],
+      "answer": 0,
+      "explain": "128 words = 512 bytes，但 Stack 上不是只有你宣告的變數：`buf[200]` 佔 200、呼叫 `sprintf()` 需要它自己的呼叫框架與工作空間約 300 bytes、中斷發生時還要備份約 64 bytes 的暫存器——加總約 **564 bytes > 512 bytes**，多出來的部分會覆蓋 Stack 底線外的鄰居記憶體，造成 HardFault 或難以重現的詭異 bug。「buf 比 512 小所以一定沒事」正是最常見的誤判：忽略了函式呼叫與中斷的隱形開銷。編譯不會失敗，因為編譯器根本不知道你給這個 Task 的 Stack 有多大；FreeRTOS 也**從不**自動擴大 Stack——大小在建立時就固定了，防護只能靠 `configCHECK_FOR_STACK_OVERFLOW` 事後抓。",
+      "explainDiagram": "512 bytes 的 Stack 裝了：\n  暫存器備份  約 64 B\n  buf[200]       200 B\n  sprintf 框架約 300 B\n  ─────────────────\n  合計約 564 B → 越界 52 B 蓋到鄰居！"
+    },
+    {
+      "q": "呼叫 uxTaskGetStackHighWaterMark( NULL ) 得到回傳值 12，代表什麼意思？",
+      "options": [
+        "目前這個 Task 的 Stack 從建立到現在總共使用了 12 bytes",
+        "歷史最擠的那一刻只剩 12 words 可用，已經很危險",
+        "整個 FreeRTOS Heap（ucHeap）還剩 12KB 可以分配",
+        "這個 Task 的 Stack 已經越界覆蓋了鄰居 12 bytes"
+      ],
+      "answer": 1,
+      "explain": "High Water Mark 回傳的是「**歷史最低剩餘量**」，單位是 word：12 words × 4 = 48 bytes，代表這個 Task 曾經離溢位只差 48 bytes，實務上低於 16 words 就該加大 Stack 了。它量的是「剩餘」不是「已用」，而且是歷史最小值、不是目前值——就算現在很空，只要曾經擠過，數字就會留下紀錄。它跟 Heap 完全無關，查 Heap 剩餘量要用 `xPortGetFreeHeapSize()`。至於「已溢位 12 bytes」也不對：真的溢位時鄰居記憶體已被蓋掉，這個函式沒辦法回報負值，它只能在溢位**之前**當預警雷達用。"
+    },
+    {
+      "q": "Heap 總共 15360 bytes，下面的 Task 每 1000ms 執行一圈。大約多久之後 pvPortMalloc() 會開始回傳 NULL？",
+      "code": "void vSensorTask( void *pvParameters )\n{\n    for( ;; )\n    {\n        uint8_t *p = pvPortMalloc( 100 );\n        read_sensor( p );\n        send_data( p );\n        /* 忘了 vPortFree(p) */\n        vTaskDelay( pdMS_TO_TICKS( 1000 ) );\n    }\n}",
+      "options": [
+        "大約 15 秒後",
+        "永遠不會，FreeRTOS 有垃圾回收機制",
+        "大約 15360 秒後（4 小時多）",
+        "大約 153 秒後（約 2 分半）"
+      ],
+      "answer": 3,
+      "explain": "每圈漏 100 bytes、每秒一圈，15360 ÷ 100 ≈ **153.6**，所以理論上約第 153 圈（153 秒、約 2 分半）就借不到了；實際上 Heap 還要先扣掉 Task Stack（512 bytes）、TCB（92 bytes）和每塊配置的 8 bytes 管理標頭，所以大約**第 140 圈**就會失敗——只會更早、不會更晚。FreeRTOS 是為只有幾十 KB RAM 的 MCU 設計的，**沒有** Java／Python 那種垃圾回收，借了不還就是永遠漏掉。「15 秒」是誤把 15360 除以 1000；「15360 秒」是誤把每秒漏 100 bytes 當成每秒漏 1 byte。最致命的是這段程式碼連 `p != NULL` 都沒檢查，回傳 NULL 之後 `read_sensor(p)` 直接對 0x00000000 附近亂寫，整台 HardFault。",
+      "explainDiagram": "0s    第 1 圈 malloc(100) → OK，Heap -100\n1s    第 2 圈 → OK……每秒穩定 -100 bytes\n140s  實際見底（先扣 Stack/TCB/標頭）\n153s  理論見底：15360 ÷ 100 ≈ 153\n之後  malloc 回傳 NULL → 沒檢查 → HardFault"
+    },
+    {
+      "q": "關於下面程式碼中 p 與那 100 bytes 資料的位置，哪一個敘述才正確？",
+      "code": "void vTask( void *pvParameters )\n{\n    uint8_t *p = pvPortMalloc( 100 );\n    /* 假設：變數 p 自己的位址是 0x2001FF74，\n       pvPortMalloc 的回傳值是 0x20001DB0 */\n}",
+      "options": [
+        "指標變數 p 本身住在 Heap 的 0x20001DB0，資料跟著它一起放",
+        "那 100 bytes 資料本體住在 Task Stack 的 0x2001FF74",
+        "vPortFree( p ) 會把 p 這個指標變數本身從 Stack 上移除回收",
+        "p 在 Stack、資料在 Heap；vPortFree 歸還的是 Heap 那 100 bytes"
+      ],
+      "answer": 3,
+      "explain": "指標就是一張寫著房號的便條紙：便條紙本身（變數 `p`，4 bytes）放在 Task 的 Stack 高位址 **0x2001FF74**，紙上寫的內容是 Heap 的低位址 **0x20001DB0**，資料本體永遠在 Heap。前兩個選項剛好把兩者對調——這是初學者最常見的混淆，記住「**變數在 Stack、資料在 Heap**」就不會錯。`vPortFree(p)` 歸還的是紙上寫的那個位址所指的 100 bytes，`p` 這個變數本身要等函式結束、Stack 框架收回時才消失，所以 free 之後最好立刻 `p = NULL`，避免誤用已歸還的記憶體。",
+      "explainDiagram": "Stack 0x2001FF74        Heap 0x20001DB0\n┌────────────────┐      ┌───────────────┐\n│ p = 0x20001DB0 │ ───▶ │ 100 bytes資料 │\n└────────────────┘      └───────────────┘\n vPortFree(p) 還的是右邊那塊，不是 p 自己"
+    },
+    {
+      "q": "使用 xTaskCreateStatic() 建立 Task 時，TCB 與 Stack 的記憶體放在哪裡？",
+      "options": [
+        "使用者自己宣告的全域 StaticTask_t 與 StackType_t 陣列裡",
+        "FreeRTOS 的 ucHeap 陣列裡，由 pvPortMalloc 配置",
+        "CPU 的通用暫存器 R0～R12 裡，存取速度最快",
+        "Flash 的程式區，跟程式碼放在一起以節省 RAM"
+      ],
+      "answer": 0,
+      "explain": "靜態建立的重點就是「**自備乾糧**」：使用者先宣告全域的 `static StaticTask_t xTaskBuffer;` 和 `static StackType_t xStack[128];`，連結器在編譯期就把它們排進 `.bss` 區、位址永遠固定，`xTaskCreateStatic()` 只是把這兩塊的位址交給 FreeRTOS 登記，全程不碰 Heap、不可能回傳失敗。「從 ucHeap 配置」是 `xTaskCreate()`（動態版）的行為，兩者正好相反。CPU 暫存器總共只有幾十 bytes，是運算用的工作檯，裝不下 512 bytes 的 Stack；Flash 是唯讀的，而 Stack 每毫秒都要被讀寫，根本不可能放那裡。"
+    },
+    {
+      "q": "為什麼航太、醫療這類「絕不能當機」的系統，常常明文規定只能用 xTaskCreateStatic()、禁用 xTaskCreate()？",
+      "options": [
+        "因為靜態建立少了一層 Heap 間接存取，Task 執行速度快 10 倍",
+        "因為靜態建立不需要連結 heap_4.c，可以省下大量 Flash 空間",
+        "因為記憶體用量在編譯期就確定，不會在執行期因 Heap 不足而失敗",
+        "因為 xTaskCreate 在新版 FreeRTOS 已經被移除了"
+      ],
+      "answer": 2,
+      "explain": "關鍵在「**可預測性**」：動態建立在執行期呼叫 `pvPortMalloc()`，Heap 不夠時會回傳 NULL——飛到一半才發現建不出 Task，是高可靠系統絕不能接受的；靜態建立的記憶體在編譯期就排定，連結器的 map 檔可以直接看到總用量，超過 RAM 會**在編譯階段就報錯**，而且沒有 Heap 就沒有碎片化。速度方面兩者建立完成後的執行路徑完全相同，沒有 10 倍差距；靜態版省的也不是 Flash，而是「執行期的不確定性」。`xTaskCreate()` 在 FreeRTOS V10、V11 都仍然存在，只是安全規範（如 MISRA 相關規定）常要求禁用動態配置而已。"
+    },
+    {
+      "q": "下面這段程式碼跑了 10000 圈之後，Heap 的可用空間會變成怎樣？",
+      "code": "void vSensorTask( void *pvParameters )\n{\n    for( ;; )\n    {\n        uint8_t *p = pvPortMalloc( 100 );\n        if( p != NULL )\n        {\n            read_sensor( p );\n            send_data( p );\n            vPortFree( p );\n        }\n        vTaskDelay( pdMS_TO_TICKS( 1000 ) );\n    }\n}",
+      "options": [
+        "每圈仍然淨漏 100 bytes，早在第 153 圈左右 Heap 就歸零了",
+        "維持穩定：每圈有借有還，淨變化是 0",
+        "反覆借還會讓 Heap 愈來愈碎，大約第 100 圈之後 malloc 就開始失敗",
+        "ucHeap 會隨使用量自動長大，所以不管跑幾圈都夠用"
+      ],
+      "answer": 1,
+      "explain": "這一版每圈「借 100 → 用 → 還 100」，淨變化是 **0**，跑 10000 圈之後 Heap 可用量跟第 1 圈結束時一樣，這就是正確配對 malloc／free 的威力。「第 153 圈歸零」是**沒有** `vPortFree()` 那個錯誤版本的下場，這裡不適用。也不會愈來愈碎：heap_4.c 在 `vPortFree()` 時會檢查前後鄰居是否也是空區塊並**合併**（coalesce），而且同樣大小的重複借還幾乎都會落在同一個位置。最後，`ucHeap` 是編譯期就固定大小的陣列（例如 15360 bytes），執行期絕對不會自動長大。"
+    },
+    {
+      "q": "FreeRTOS 提供 heap_1.c 到 heap_5.c 五種記憶體管理方案。相較於最陽春的 heap_1.c，heap_4.c 最關鍵的能力是什麼？",
+      "options": [
+        "支援歸還記憶體，且會把相鄰空閒區塊合併成大塊",
+        "可以把多塊不連續的 RAM（例如內部 RAM 加外部 SDRAM）合起來當一個 Heap 用",
+        "完全不需要設定 configTOTAL_HEAP_SIZE",
+        "會在執行期自動偵測並修復 Task 的 Stack 溢位"
+      ],
+      "answer": 0,
+      "explain": "heap_1.c 是「只借不還」——沒有 `vPortFree()`，適合開機配置完就再也不釋放的極簡系統；heap_4.c 不但能還，還會在歸還時檢查前後鄰居、把相鄰空塊**合併**成大塊，這樣借還 1000 次之後依然租得出大塊記憶體，是實務上最常用的預設選擇（heap_2.c 能還但不合併，容易碎片化，已不建議使用）。「多塊不連續 RAM 合併成一個 Heap」是 **heap_5.c** 的招牌功能，不是 heap_4.c。heap_4.c 一樣需要 `configTOTAL_HEAP_SIZE` 來決定 ucHeap 大小；而 Stack 溢位偵測是 `configCHECK_FOR_STACK_OVERFLOW` 的職責，跟哪一版 heap 完全無關，而且它只能「偵測回報」、沒有任何方案能「自動修復」溢位。"
+    }
+  ]
+}

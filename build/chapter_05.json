@@ -1,0 +1,322 @@
+{
+  "id": "sem",
+  "num": 5,
+  "title": "Semaphore / Mutex 篇：同步與互斥",
+  "subtitle": "Binary Semaphore 是按鈴通知、Mutex 是廁所門鎖——一次搞懂同步、互斥、優先權繼承與死鎖",
+  "blocks": [
+    {
+      "type": "h3",
+      "text": "為什麼需要 Semaphore 與 Mutex？"
+    },
+    {
+      "type": "p",
+      "text": "上一章我們學會用 Queue 在 Task 之間傳「資料」。但很多時候要傳的其實不是資料，而是兩件更單純的事：第一，「喂，事件發生了，快起床做事！」（**同步**）；第二，「這個東西我正在用，你先等等！」（**互斥**）。FreeRTOS 為這兩件事準備了兩把利器：**Semaphore（號誌）** 負責同步，**Mutex（互斥鎖）** 負責互斥。它們的 API 長得幾乎一樣（都用 `xSemaphoreTake()` / `xSemaphoreGive()`），但個性完全不同——搞混的話，輕則輸出亂掉，重則整台機器卡死。"
+    },
+    {
+      "type": "analogy",
+      "title": "🔔 類比：Binary Semaphore = 櫃檯的服務鈴",
+      "text": "便利商店店員在後面補貨（Task 進入 Blocked，不耗 CPU），客人走到櫃檯「叮！」按一下鈴（give），店員立刻醒來出來服務（take 成功，Blocked → Ready → Running）。鈴只有「響過 / 沒響過」兩種狀態，按 10 次和按 1 次效果一樣——這就是 Binary（二元）的意思。重點：按鈴的人（ISR 或別的 Task）和聽鈴的人（等待的 Task）是不同人，這叫「同步」：一方通知，一方等待。"
+    },
+    {
+      "type": "h3",
+      "text": "Binary Semaphore：用按鈴通知「事件發生了」"
+    },
+    {
+      "type": "p",
+      "text": "`xSemaphoreCreateBinary()` 建立的 Binary Semaphore 只有兩種狀態：0（沒事件）和 1（有事件），而且**初始值是 0**。所以等待的 Task 第一次呼叫 `xSemaphoreTake()` 就會直接進入 Blocked——就像鈴還沒響，店員就先去後面睡。最經典的用法是「中斷同步」：ISR 用 `xSemaphoreGiveFromISR()` 按鈴，把又慢又長的處理工作丟給 Task 做，讓 ISR 本身在 10μs 等級的超短時間內結束。"
+    },
+    {
+      "type": "code",
+      "variant": "good",
+      "title": "✅ 正確：按鈕中斷 ISR 用 Semaphore 喚醒處理 Task",
+      "code": "#include <stdio.h>\n#include \"FreeRTOS.h\"\n#include \"task.h\"\n#include \"semphr.h\"\n\nSemaphoreHandle_t xButtonSem;  // Binary Semaphore 把手\n\n// 按鈕外部中斷 ISR（EXTI0）\nvoid EXTI0_IRQHandler(void)\n{\n    BaseType_t xHigherPriorityTaskWoken = pdFALSE;\n\n    // ISR 裡一定要用 FromISR 版本！\n    xSemaphoreGiveFromISR(xButtonSem,\n                          &xHigherPriorityTaskWoken);\n\n    // 若喚醒了更高優先權的 Task，離開 ISR 立刻切換\n    portYIELD_FROM_ISR(xHigherPriorityTaskWoken);\n}\n\n// 按鈕處理 Task（優先權 3）\nvoid vButtonTask(void *pvParameters)\n{\n    for (;;) {\n        // 等按鈴：事件沒來就 Blocked，完全不耗 CPU\n        if (xSemaphoreTake(xButtonSem,\n                           portMAX_DELAY) == pdTRUE) {\n            printf(\"按鈕被按下了！\\n\");\n        }\n    }\n}\n\nint main(void)\n{\n    xButtonSem = xSemaphoreCreateBinary();  // 初始值 0\n    xTaskCreate(vButtonTask, \"BTN\", 128, NULL, 3, NULL);\n    vTaskStartScheduler();\n    for (;;);  // 正常情況下不會執行到這裡\n}"
+    },
+    {
+      "type": "timeline",
+      "title": "按鈕事件的完整時間線（500ms 時使用者按下按鈕）",
+      "rows": [
+        { "t": "0ms", "event": "vButtonTask Running：呼叫 xSemaphoreTake()，Semaphore 計數 = 0 → 進入 Blocked" },
+        { "t": "0~500ms", "event": "vButtonTask Blocked（CPU 使用率 0%），換 Idle Task Running" },
+        { "t": "500ms", "event": "使用者按下按鈕 → EXTI0 ISR 執行 xSemaphoreGiveFromISR()，計數 0 → 1" },
+        { "t": "500ms+", "event": "vButtonTask：Blocked → Ready；portYIELD_FROM_ISR() 要求離開 ISR 後立刻切換" },
+        { "t": "500ms++", "event": "vButtonTask：Ready → Running，take 成功（計數 1 → 0），印出「按鈕被按下了！」" },
+        { "t": "501ms", "event": "再次呼叫 xSemaphoreTake() → 又進入 Blocked，安靜等下一次按鈴" }
+      ]
+    },
+    {
+      "type": "analogy",
+      "title": "🅿️ 類比：Counting Semaphore = 停車場的剩餘車位計數器",
+      "text": "停車場入口的看板寫著「剩餘車位：3」。每進一台車，計數減 1；減到 0 時，後面的車就在閘門前排隊等（Blocked）。每出一台車，計數加 1，排隊的第一台車就放行。Counting Semaphore 的計數值 = 剩餘車位數，適合管理「同一種資源有好幾份」的場合。"
+    },
+    {
+      "type": "p",
+      "text": "如果資源不只一份呢？例如充電站有 3 個充電座、記憶體池有 5 塊緩衝區。這時用 **Counting Semaphore**：`xSemaphoreCreateCounting(3, 3)` 表示「最大值 3、初始值 3」。每次 `take` 計數減 1，減到 0 之後再有 Task 來 take 就會 Blocked；每次 `give` 計數加 1，等待中的 Task 就會被喚醒。"
+    },
+    {
+      "type": "code",
+      "variant": "neutral",
+      "title": "Counting Semaphore：3 個充電座的停車場",
+      "code": "// 充電站有 3 個充電座，最多 3 台車同時充電\nSemaphoreHandle_t xChargerSem;\n\nvoid vSetup(void)\n{\n    // (最大值, 初始值) = (3, 3)：一開始 3 座全空\n    xChargerSem = xSemaphoreCreateCounting(3, 3);\n}\n\nvoid vCarTask(void *pvParameters)\n{\n    for (;;) {\n        // 進場：take 一次，剩餘座位 -1；沒位就排隊（Blocked）\n        xSemaphoreTake(xChargerSem, portMAX_DELAY);\n\n        vTaskDelay(pdMS_TO_TICKS(2000));  // 充電 2000ms\n\n        // 離場：give 一次，剩餘座位 +1\n        xSemaphoreGive(xChargerSem);\n\n        vTaskDelay(pdMS_TO_TICKS(500));   // 出去晃 500ms\n    }\n}"
+    },
+    {
+      "type": "h3",
+      "text": "Mutex：保護共享資源的廁所門鎖"
+    },
+    {
+      "type": "analogy",
+      "title": "🚻 類比：Mutex = 廁所門鎖",
+      "text": "公司只有一間廁所（共享資源）。誰進去誰鎖門（take），用完自己開門出來（give）——重點是：**只有鎖門的那個人能開門**，你不可能從外面幫別人開鎖。門鎖一開始是開著的（初始值 1），第一個到的人直接進；後面的人只能在門口等（Blocked），直到裡面的人出來。這就是「互斥」：同一時間最多一個人使用。"
+    },
+    {
+      "type": "p",
+      "text": "Mutex 的標準三步驟：`xSemaphoreTake()` 鎖門 → 使用共享資源 → `xSemaphoreGive()` 開門。`xSemaphoreCreateMutex()` 建立時**初始值是 1**（門是開的），這和 Binary Semaphore 的初始值 0 正好相反。另一個關鍵規則：**誰 take 誰 give**——Mutex 內部用 `pxMutexHolder` 記錄持有者，非持有者去 give 別人的鎖是非法操作：開啟 `configASSERT()` 時會當場停在斷言，讓你立刻抓到這個 bug；沒開斷言時鎖會被誤釋放，埋下更難追查的問題（遞迴 Mutex 的 `xSemaphoreGiveRecursive()` 則會檢查持有者並回傳 `pdFAIL`）。"
+    },
+    {
+      "type": "code",
+      "variant": "bad",
+      "title": "❌ 錯誤：兩個 Task 搶著 printf，沒有任何保護",
+      "code": "#include <stdio.h>\n#include \"FreeRTOS.h\"\n#include \"task.h\"\n\n// 兩個 Task 同時對 UART printf，完全沒有保護\nvoid vTaskA(void *pvParameters)\n{\n    for (;;) {\n        printf(\"AAAAAAAAAAAA\\n\");\n        vTaskDelay(pdMS_TO_TICKS(10));\n    }\n}\n\nvoid vTaskB(void *pvParameters)\n{\n    for (;;) {\n        printf(\"BBBBBBBBBBBB\\n\");\n        vTaskDelay(pdMS_TO_TICKS(10));\n    }\n}\n\n// 實際 UART 輸出可能變成這樣：\n// AAAABBBBBBAABBBB\n// AABBAABB   ← A 印到一半被 B 插隊，全部交錯亂掉！"
+    },
+    {
+      "type": "diagram",
+      "title": "為什麼會交錯？兩個 Task、一個 UART",
+      "text": "        兩個 Task 搶同一個 UART\n\n0x20020000 ┌───────────────┐ ← 高位址\n           │ Task A 的堆疊  │ 128×4 bytes\n0x2001FE00 ├───────────────┤\n           │ Task B 的堆疊  │ 128×4 bytes\n0x2001FC00 └───────────────┘\n                │       │\n                ▼ 同時寫入！▼\n0x40011004 ┌───────────────┐\n           │ UART 資料暫存器 │ ← 只有一個！\n           └───────────────┘\n     共享資源沒上鎖 → 輸出交錯成亂碼"
+    },
+    {
+      "type": "code",
+      "variant": "good",
+      "title": "✅ 正確：用 Mutex 把 printf 圈起來，輸出完整不交錯",
+      "code": "#include <stdio.h>\n#include \"FreeRTOS.h\"\n#include \"task.h\"\n#include \"semphr.h\"\n\nSemaphoreHandle_t xUartMutex;  // 保護 UART 的門鎖\n\nvoid vTaskA(void *pvParameters)\n{\n    for (;;) {\n        xSemaphoreTake(xUartMutex, portMAX_DELAY); // 鎖門\n        printf(\"AAAAAAAAAAAA\\n\");                 // 用資源\n        xSemaphoreGive(xUartMutex);                // 開門\n        vTaskDelay(pdMS_TO_TICKS(10));\n    }\n}\n\nvoid vTaskB(void *pvParameters)\n{\n    for (;;) {\n        xSemaphoreTake(xUartMutex, portMAX_DELAY);\n        printf(\"BBBBBBBBBBBB\\n\");\n        xSemaphoreGive(xUartMutex);\n        vTaskDelay(pdMS_TO_TICKS(10));\n    }\n}\n\nint main(void)\n{\n    xUartMutex = xSemaphoreCreateMutex();  // 初始值 1\n    xTaskCreate(vTaskA, \"A\", 128, NULL, 2, NULL);\n    xTaskCreate(vTaskB, \"B\", 128, NULL, 2, NULL);\n    vTaskStartScheduler();\n    for (;;);\n}"
+    },
+    {
+      "type": "h3",
+      "text": "優先權反轉：Mutex 的隱藏殺手（與它的解藥）"
+    },
+    {
+      "type": "p",
+      "text": "想像 Task L（優先權 1）拿著 Mutex 慢慢用資源，Task H（優先權 3）在等這把鎖。照理說 H 只要等 L 用完就好——但這時 Task M（優先權 2）跳出來攪局：M 比 L 高，把 L 踢下 CPU 開始跑自己的事。結果變成 **H（最高優先權）被迫等 M（中優先權）跑完**，這就是「優先權反轉」。1997 年 NASA 火星探路者號（Mars Pathfinder）就因為這個問題在火星上不斷重開機，最後工程師從地球遠端打開 Mutex 的優先權繼承功能才救回來。FreeRTOS 的 Mutex 內建**優先權繼承**：H 開始等鎖的那一刻，L 被暫時提升到優先權 3，M 就搶不走 CPU；L 一 give 就立刻降回原本的優先權 1。"
+    },
+    {
+      "type": "timeline",
+      "title": "優先權繼承實況：L(1) 持鎖、H(3) 等鎖、M(2) 攪局",
+      "rows": [
+        { "t": "0ms", "event": "Task L（優先權 1）Running：take Mutex 成功，開始使用資源" },
+        { "t": "2ms", "event": "Task H（優先權 3）就緒並搶走 CPU：take 同一個 Mutex → 拿不到 → Blocked" },
+        { "t": "2ms+", "event": "優先權繼承啟動！FreeRTOS 暫時把 L 從優先權 1 提升到 3" },
+        { "t": "3ms", "event": "Task M（優先權 2）就緒想搶 CPU——但 L 現在是優先權 3，M 搶不走（攪局失敗）" },
+        { "t": "5ms", "event": "L 用完資源 give Mutex → L 立刻降回優先權 1；H：Blocked → Ready → Running" },
+        { "t": "5ms+", "event": "H take 成功繼續執行；M 要等 H 忙完才輪得到" }
+      ]
+    },
+    {
+      "type": "warn",
+      "title": "⚠️ 常見陷阱：拿 Binary Semaphore 當 Mutex 用",
+      "text": "Binary Semaphore 也能寫出 take → 用資源 → give 的形狀，但它**沒有優先權繼承**，一遇到 L/H/M 的劇本就會發生優先權反轉，高優先權 Task 被中優先權 Task 無限期拖延。而且 Semaphore 任何 Task 都能 give，一個手滑就把別人正在用的資源「開鎖」了。保護共享資源請一律用 `xSemaphoreCreateMutex()`。"
+    },
+    {
+      "type": "compare",
+      "title": "Semaphore vs Mutex 全面對決",
+      "headers": ["比較項目", "Semaphore", "Mutex"],
+      "rows": [
+        ["建立 API", "xSemaphoreCreateBinary()", "xSemaphoreCreateMutex()"],
+        ["初始值", "0（空的，要先 give 才能 take）", "1（門開著，可立刻 take）"],
+        ["用途", "同步：通知「事件發生了」", "互斥：保護共享資源"],
+        ["誰能 give？", "誰都可以（連 ISR 都行）", "只有持有者（take 到的那個 Task）"],
+        ["優先權繼承", "沒有", "有（自動啟動）"],
+        ["能否用在 ISR", "可以，用 xSemaphoreGiveFromISR()", "不行！ISR 完全不能用 Mutex"]
+      ]
+    },
+    {
+      "type": "h3",
+      "text": "死鎖：你等我、我等你，一起等到天荒地老"
+    },
+    {
+      "type": "p",
+      "text": "死鎖（Deadlock）最經典的配方是「兩把鎖、兩種順序」：Task A 先拿 Mutex1 再要 Mutex2，Task B 先拿 Mutex2 再要 Mutex1。只要時機湊巧——A 拿到 1、B 拿到 2——兩邊就永遠互相等待。更可怕的是：這種 bug 平常測不出來，因為要「時機剛好」才會發生，往往是產品出貨 3 個月後才在客戶端卡死。"
+    },
+    {
+      "type": "code",
+      "variant": "bad",
+      "title": "❌ 錯誤：兩個 Task 用相反順序取鎖 → 死鎖",
+      "code": "SemaphoreHandle_t xMutex1;  // 保護 SPI 匯流排\nSemaphoreHandle_t xMutex2;  // 保護 SD 卡\n\n// Task A：先拿 Mutex1，再要 Mutex2\nvoid vTaskA(void *pvParameters)\n{\n    for (;;) {\n        xSemaphoreTake(xMutex1, portMAX_DELAY);\n        vTaskDelay(pdMS_TO_TICKS(10));  // 模擬處理 10ms\n        xSemaphoreTake(xMutex2, portMAX_DELAY); // ← 卡死點\n        // （同時使用 SPI 和 SD 卡）\n        xSemaphoreGive(xMutex2);\n        xSemaphoreGive(xMutex1);\n    }\n}\n\n// Task B：先拿 Mutex2，再要 Mutex1（順序相反！）\nvoid vTaskB(void *pvParameters)\n{\n    for (;;) {\n        xSemaphoreTake(xMutex2, portMAX_DELAY);\n        vTaskDelay(pdMS_TO_TICKS(10));\n        xSemaphoreTake(xMutex1, portMAX_DELAY); // ← 卡死點\n        // （同時使用 SPI 和 SD 卡）\n        xSemaphoreGive(xMutex1);\n        xSemaphoreGive(xMutex2);\n    }\n}"
+    },
+    {
+      "type": "timeline",
+      "title": "死鎖是怎麼一步步形成的",
+      "rows": [
+        { "t": "0ms", "event": "Task A Running：take Mutex1 成功（Mutex1 持有者 = A）" },
+        { "t": "1ms", "event": "切換到 Task B：take Mutex2 成功（Mutex2 持有者 = B）" },
+        { "t": "10ms", "event": "Task A：take Mutex2 → Mutex2 在 B 手上 → A 進入 Blocked 等 B" },
+        { "t": "11ms", "event": "Task B：take Mutex1 → Mutex1 在 A 手上 → B 進入 Blocked 等 A" },
+        { "t": "11ms 之後", "event": "A 等 B、B 等 A，兩個 Task 永遠 Blocked——死鎖！系統只剩 Idle Task 在空轉" }
+      ]
+    },
+    {
+      "type": "tip",
+      "title": "💡 死鎖解法：全體遵守同一個取鎖順序",
+      "text": "死鎖的成因是「循環等待」，而打破它最簡單的方法就是訂規矩：**需要多把鎖時，所有 Task 一律用相同順序取鎖**（例如都先 Mutex1、再 Mutex2）。順序一致，循環等待的環就永遠形不成。釋放時習慣上用相反順序（後拿的先放）。"
+    },
+    {
+      "type": "code",
+      "variant": "good",
+      "title": "✅ 正確：所有 Task 都先拿 Mutex1、再拿 Mutex2",
+      "code": "// 全公司規矩：需要兩把鎖時，一律先 Mutex1、後 Mutex2\n\nvoid vTaskA(void *pvParameters)\n{\n    for (;;) {\n        xSemaphoreTake(xMutex1, portMAX_DELAY); // 先 1\n        xSemaphoreTake(xMutex2, portMAX_DELAY); // 後 2\n        // （同時使用 SPI 和 SD 卡）\n        xSemaphoreGive(xMutex2);  // 後拿的先放\n        xSemaphoreGive(xMutex1);\n        vTaskDelay(pdMS_TO_TICKS(10));\n    }\n}\n\nvoid vTaskB(void *pvParameters)\n{\n    for (;;) {\n        xSemaphoreTake(xMutex1, portMAX_DELAY); // 一樣先 1\n        xSemaphoreTake(xMutex2, portMAX_DELAY); // 一樣後 2\n        // （同時使用 SPI 和 SD 卡）\n        xSemaphoreGive(xMutex2);\n        xSemaphoreGive(xMutex1);\n        vTaskDelay(pdMS_TO_TICKS(10));\n    }\n}\n// B 若晚一步，會在 take Mutex1 時乖乖排隊，\n// 等 A 全部釋放後再進場——永遠不會互相卡死。"
+    },
+    {
+      "type": "warn",
+      "title": "⚠️ 常見陷阱：ISR 裡的 API 使用規則",
+      "text": "在 ISR 中呼叫 `xSemaphoreGive()`（沒有 FromISR）可能觸發 `configASSERT` 直接當機——ISR 裡一律改用 `xSemaphoreGiveFromISR()`，並搭配 `portYIELD_FROM_ISR()`。至於 Mutex：**ISR 完全不能用**！因為優先權繼承必須知道「持有者是哪個 Task」，而 ISR 根本沒有 Task 身分，FreeRTOS 官方文件明確禁止在 ISR 中操作 Mutex。"
+    },
+    {
+      "type": "tip",
+      "title": "💡 記住",
+      "text": "同步用 Semaphore（初始 0，**別人 give、我 take**）；互斥用 Mutex（初始 1，**我 take、我 give**）。看到「事件通知」想按鈴，看到「共享資源」想廁所門鎖，看到「多份相同資源」想停車場計數器。保護資源永遠選 Mutex——它多了優先權繼承和持有者檢查這兩道保險。"
+    },
+    {
+      "type": "interview",
+      "q": "Semaphore 和 Mutex 有什麼差別？各在什麼場合使用？",
+      "a": "Semaphore 用於「同步」，Mutex 用於「互斥」。Binary Semaphore 初始值是 0，像服務鈴：ISR 或另一個 Task 用 give 通知事件發生，等待的 Task 用 take 接收，任何人都能 give，所以適合中斷喚醒 Task 這種事件通知；資源有多份時就改用 Counting Semaphore 當計數器。Mutex 初始值是 1，像廁所門鎖：Task 先 take 鎖門、使用共享資源（例如 UART 或 I2C）、再 give 開門，而且只有持有者能 give。Mutex 還內建優先權繼承：當高優先權 Task 在等鎖時，FreeRTOS 會暫時把持鎖的低優先權 Task 提升到相同優先權，避免優先權反轉；Semaphore 沒有這個機制。最後要注意 ISR 中只能用 FromISR 版本的 Semaphore API，而 Mutex 完全不能在 ISR 中使用。"
+    }
+  ],
+  "questions": [
+    {
+      "q": "用 xSemaphoreCreateBinary() 建立一個 Binary Semaphore 後，某個 Task 立刻呼叫 xSemaphoreTake(xSem, portMAX_DELAY)，會發生什麼事？",
+      "options": [
+        "初始值是 0，拿不到 → Blocked 等人 give",
+        "初始值是 1，Task 立刻 take 成功，計數扣成 0 之後繼續執行",
+        "初始值是 0，take 立刻回傳 pdFALSE，Task 繼續執行",
+        "初始值由 xSemaphoreCreateBinary() 的參數決定"
+      ],
+      "answer": 0,
+      "explain": "`xSemaphoreCreateBinary()` 建立的 Semaphore **初始值是 0**（空的），所以立刻 take 的 Task 會因為拿不到而進入 Blocked，直到 ISR 或其他 Task give 才會醒來——這正是「按鈴通知」的設計：鈴還沒響，店員就先趴著睡。選項 B 錯在把初始值當成 1，那是 `xSemaphoreCreateMutex()` 的行為，兩者正好相反。選項 C 錯是因為這裡指定了 `portMAX_DELAY`，take 會無限期等待而不是立刻回傳（timeout 給 0 才會立刻回傳 `pdFALSE`）。選項 D 錯是因為 `xSemaphoreCreateBinary()` 根本沒有參數可以指定初始值。"
+    },
+    {
+      "q": "關於 Mutex 的 give（釋放），下列敘述何者正確？",
+      "options": [
+        "任何 Task 都可以 give 別人持有的 Mutex，幫忙解鎖",
+        "在 ISR 裡可以用 xSemaphoreGiveFromISR() 代替持有者釋放 Mutex",
+        "只有持有者才可以 give——誰上鎖誰開鎖",
+        "Mutex 不需要 give，持有超過 100ms 會自動釋放"
+      ],
+      "answer": 2,
+      "explain": "Mutex 是「廁所門鎖」：誰 take（鎖門）誰才有資格 give（開門），FreeRTOS 用 `pxMutexHolder` 記錄持有者，設計原則就是「誰上鎖誰開鎖」。非持有者呼叫 give 屬於非法操作：開啟 `configASSERT()` 時會當場停在斷言，沒開斷言時鎖會被誤釋放（遞迴 Mutex 的 `xSemaphoreGiveRecursive()` 才會檢查持有者並回傳 `pdFAIL`）。選項 A 描述的是 Semaphore 的行為——Semaphore 誰都能 give，但 Mutex 不行。選項 B 錯得更嚴重：Mutex 完全不能在 ISR 中使用，因為優先權繼承需要知道持有者是哪個 Task，而 ISR 沒有 Task 身分。選項 D 是幻想出來的功能，FreeRTOS 的 Mutex 不會自動釋放，忘記 give 就會讓等待的 Task 永遠 Blocked。"
+    },
+    {
+      "q": "「優先權繼承（Priority Inheritance）」這個機制，在 FreeRTOS 中誰擁有？",
+      "options": [
+        "Binary Semaphore 和 Mutex 都有",
+        "只有 Binary Semaphore 有",
+        "只有 Mutex 有",
+        "都沒有，需要工程師自己實作"
+      ],
+      "answer": 2,
+      "explain": "優先權繼承是 **Mutex 獨有**的機制：當高優先權 Task 開始等鎖，FreeRTOS 會把持鎖的低優先權 Task 暫時提升到等待者的優先權，give 之後再降回原優先權。Binary/Counting Semaphore 完全沒有這個機制，這也是「保護共享資源要用 Mutex 而不是 Semaphore」的核心理由，考試和面試都超愛考。選 A 或 B 是把兩者的個性搞反了；選 D 的同學可能想到其他 RTOS，但在 FreeRTOS 只要 `configUSE_MUTEXES` 設為 1，用 `xSemaphoreCreateMutex()` 建立的 Mutex 就自動內建優先權繼承，不必自己實作。"
+    },
+    {
+      "q": "在按鈕中斷的 ISR 裡要通知（釋放）一個 Binary Semaphore 來喚醒 Task，應該呼叫哪個 API？",
+      "options": [
+        "xSemaphoreGive()",
+        "xSemaphoreGiveFromISR()",
+        "xSemaphoreTakeFromISR()",
+        "vTaskDelay()"
+      ],
+      "answer": 1,
+      "explain": "ISR 裡必須用結尾帶 `FromISR` 的 API：`xSemaphoreGiveFromISR()` 保證絕不等待、不會把 ISR 卡住，還會透過 `xHigherPriorityTaskWoken` 參數告訴你要不要在 ISR 結束時呼叫 `portYIELD_FROM_ISR()` 立刻切換 Task。選項 A 的 `xSemaphoreGive()` 在 ISR 中呼叫可能觸發 `configASSERT` 直接當機，因為它的內部路徑是為 Task 情境設計的。選項 C 的 `xSemaphoreTakeFromISR()` 確實存在，但它是「拿」不是「放」，方向完全相反。選項 D 的 `vTaskDelay()` 是讓 Task 睡覺用的，在 ISR 裡呼叫它是大忌中的大忌。"
+    },
+    {
+      "q": "看下面的程式碼：在 500ms 使用者按下按鈕之前，vButtonTask 處於什麼狀態？按下之後它經歷了什麼狀態轉換？",
+      "code": "void EXTI0_IRQHandler(void)\n{\n    BaseType_t xWoken = pdFALSE;\n    xSemaphoreGiveFromISR(xButtonSem, &xWoken);\n    portYIELD_FROM_ISR(xWoken);\n}\n\nvoid vButtonTask(void *pvParameters)\n{\n    for (;;) {\n        xSemaphoreTake(xButtonSem, portMAX_DELAY);\n        printf(\"處理按鈕事件\\n\");\n    }\n}",
+      "options": [
+        "一直 Running，用迴圈不停檢查按鈕有沒有被按",
+        "Suspended，需要別的 Task 呼叫 vTaskResume() 才會醒",
+        "Ready，排在同優先權的佇列裡等排程器輪到它才執行",
+        "Blocked；按下後轉 Ready 再 Running"
+      ],
+      "answer": 3,
+      "explain": "按下按鈕前，`vButtonTask` 因為 `xSemaphoreTake(xButtonSem, portMAX_DELAY)` 拿不到 Semaphore（初始值 0），處於 **Blocked** 狀態，CPU 使用率是 0%，這段時間由 Idle Task 補位。500ms 按鈕按下時，ISR 執行 `xSemaphoreGiveFromISR()`，Task 從 Blocked → Ready；接著 `portYIELD_FROM_ISR()` 觸發切換，Task 從 Ready → Running 開始印訊息。選項 A 是「輪詢（polling）」的做法，會白白燒掉接近 100% 的 CPU，正是 Semaphore 要解決的問題。選項 B 搞混了 Suspended 和 Blocked：Suspended 要用 `vTaskResume()` 手動叫醒，Blocked 則是在等事件或逾時，兩者是不同狀態。",
+      "explainDiagram": "0ms      take() 失敗 → Blocked（睡著等鈴）\n0~500ms  Idle Task Running（vButtonTask 0% CPU）\n500ms    ISR give → vButtonTask：Blocked → Ready\n500ms+   portYIELD_FROM_ISR → Ready → Running\n501ms    再次 take() → 又 Blocked，等下一次"
+    },
+    {
+      "q": "執行下面的程式碼後，有 3 個 Task 各成功 take 一次且都還沒 give。此時 Semaphore 的計數值是多少？",
+      "code": "SemaphoreHandle_t xSem;\n\nvoid vSetup(void)\n{\n    // (最大值, 初始值)\n    xSem = xSemaphoreCreateCounting(5, 5);\n}",
+      "options": [
+        "2",
+        "3",
+        "5",
+        "0"
+      ],
+      "answer": 0,
+      "explain": "`xSemaphoreCreateCounting(5, 5)` 的第 2 個參數是初始值，所以一開始計數 = 5，就像停車場開幕時 5 個車位全空。每成功 take 一次計數減 1，3 個 Task 各 take 一次後：5 − 3 = **2**。此時再來 2 個 Task take 仍會成功（計數降到 0），但第 6 個來 take 的 Task 就會 Blocked，直到有人 give 讓計數回升。選 3 的同學是把「take 了 3 次」直接當成答案；選 5 的同學忘了 take 會扣計數；選 0 的同學把「take 3 次」誤會成「一路扣到底」。"
+    },
+    {
+      "q": "看下面的程式碼，兩個 Task 用相反順序取兩把 Mutex。執行一段時間後，最可能發生什麼事？",
+      "code": "void vTaskA(void *pvParameters)\n{\n    for (;;) {\n        xSemaphoreTake(xMutex1, portMAX_DELAY);\n        vTaskDelay(pdMS_TO_TICKS(10));\n        xSemaphoreTake(xMutex2, portMAX_DELAY);\n        xSemaphoreGive(xMutex2);\n        xSemaphoreGive(xMutex1);\n    }\n}\n\nvoid vTaskB(void *pvParameters)\n{\n    for (;;) {\n        xSemaphoreTake(xMutex2, portMAX_DELAY);\n        vTaskDelay(pdMS_TO_TICKS(10));\n        xSemaphoreTake(xMutex1, portMAX_DELAY);\n        xSemaphoreGive(xMutex1);\n        xSemaphoreGive(xMutex2);\n    }\n}",
+      "options": [
+        "兩個 Task 會輪流順利執行，沒有問題",
+        "A 與 B 互相等待、永遠 Blocked（死鎖）",
+        "FreeRTOS 會自動偵測死鎖並強制解開其中一把 Mutex",
+        "系統偵測到異常後會立刻自動重新開機"
+      ],
+      "answer": 1,
+      "explain": "10ms 時 A 已持有 Mutex1、B 已持有 Mutex2，接著 A 要 Mutex2（在 B 手上）→ A Blocked；11ms 時 B 要 Mutex1（在 A 手上）→ B Blocked。兩個 Task 都在等對方先放手，但對方也在等——這就是**死鎖（Deadlock）**，之後系統只剩 Idle Task 在空轉。選項 C 是常見誤解：FreeRTOS 為了保持輕量，**不會**偵測或解開死鎖，避免死鎖是工程師自己的責任。選項 D 也不會自動發生——除非你另外設了看門狗（Watchdog）逾時重開，否則死鎖只會安靜地卡住，什麼訊息都不會有。",
+      "explainDiagram": "0ms   A：take Mutex1 成功\n1ms   B：take Mutex2 成功\n10ms  A：要 Mutex2（B 持有）→ A Blocked\n11ms  B：要 Mutex1（A 持有）→ B Blocked\n之後  A 等 B、B 等 A → 死鎖，永遠卡住"
+    },
+    {
+      "q": "承上題，要根治這種死鎖，最簡單有效的做法是？",
+      "options": [
+        "把兩個 Mutex 都換成 Binary Semaphore",
+        "把 Task A 的優先權調高到比 Task B 高",
+        "在兩次 take 之間加 vTaskDelay(pdMS_TO_TICKS(100)) 錯開時間",
+        "規定所有 Task 用相同順序取鎖：都先拿 Mutex1、再拿 Mutex2"
+      ],
+      "answer": 3,
+      "explain": "死鎖的成因是「取鎖順序不一致」形成循環等待，所以最簡單的根治法就是訂規矩：**所有 Task 一律先拿 Mutex1、再拿 Mutex2**——順序一致，循環等待的環就永遠形不成，晚到的 Task 只會在第一把鎖前乖乖排隊。選項 A 更糟：Binary Semaphore 沒有優先權繼承，還可能被其他 Task 誤 give，問題只會變多。選項 B 沒用——死鎖的雙方都在 Blocked 狀態，優先權再高的睡美人也還是睡美人。選項 C 只是降低「剛好互卡」的機率，但機率不是 0，這種靠運氣的程式碼上了產線，就是半夜 3 點叫你起床除錯的那通電話。"
+    },
+    {
+      "q": "Task L（優先權 1）持有 Mutex，Task H（優先權 3）正在等這把 Mutex，此時 Task M（優先權 2）變成 Ready。如果「沒有」優先權繼承，實際霸佔 CPU、讓 H 等最久的是誰？",
+      "options": [
+        "Task L",
+        "Task H",
+        "Task M",
+        "Idle Task"
+      ],
+      "answer": 2,
+      "explain": "H 在等 L 手上的 Mutex，所以 H 是 Blocked；L 很想趕快用完釋放，但 M（優先權 2）比 L（優先權 1）高，會一直搶走 CPU 跑自己的事，L 分不到 CPU 就永遠放不了鎖。結果是 **M 攪局多久、H 就多等多久**——最高優先權的 H 實際上被中優先權的 M 綁架，這就是優先權反轉。L 不是元兇，它只是拿著鎖卻排不到 CPU；Idle Task 優先權是 0（最低），完全排不上場。FreeRTOS 的解法是 Mutex 的優先權繼承：H 開始等鎖時把 L 暫時升到優先權 3，M 就插不了隊了。",
+      "explainDiagram": "沒有優先權繼承的慘劇：\n0ms   L(1) 持鎖 Running\n2ms   H(3) 要鎖 → Blocked 等 L\n3ms   M(2) 就緒 → 搶走 L 的 CPU\n3ms~  M 跑不停，L 沒 CPU、放不了鎖\n      → H 被 M 無限期拖延！"
+    },
+    {
+      "q": "看下面的程式碼：Task A 先取得 Mutex 後就一直不放，100ms 後 Task B 呼叫 xSemaphoreGive(xMutex) 想「幫忙」解鎖。這樣寫會有什麼後果？",
+      "code": "void vTaskA(void *pvParameters)\n{\n    xSemaphoreTake(xMutex, portMAX_DELAY); // A 拿到鎖\n    for (;;) {\n        vTaskDelay(pdMS_TO_TICKS(1000));   // 一直不放\n    }\n}\n\nvoid vTaskB(void *pvParameters)\n{\n    vTaskDelay(pdMS_TO_TICKS(100)); // 確保 A 先拿到\n    BaseType_t r = xSemaphoreGive(xMutex); // 幫 A 開鎖？\n    (void)r;\n    for (;;) { vTaskDelay(pdMS_TO_TICKS(1000)); }\n}",
+      "options": [
+        "完全合法，Mutex 本來就允許任何 Task 幫別人解鎖",
+        "非法操作：開了斷言會停機，沒開則鎖被 B 誤釋放",
+        "FreeRTOS 保證回傳 pdFAIL 且 Mutex 完全不受影響，所以這樣寫無傷大雅",
+        "FreeRTOS 會把持鎖不放的 Task A 強制刪除並回收那把鎖"
+      ],
+      "answer": 1,
+      "explain": "FreeRTOS 的 Mutex 用 `pxMutexHolder` 記錄持有者，設計原則是「誰 take 誰 give」。Task B 不是持有者卻呼叫 give，核心在歸還流程（優先權繼承的還原檢查）中會撞上 `configASSERT( pxTCB == pxCurrentTCB )`，系統直接停在斷言，逼你正視這個 bug；若專案沒開 `configASSERT`，這個 give 反而會「成功」——鎖被 B 誤釋放，其他 Task 就能闖進 A 還在使用的資源，造成最難追查的資料毀損。選項 C 是常見誤解：只有**遞迴 Mutex** 的 `xSemaphoreGiveRecursive()` 會檢查持有者並回傳 `pdFAIL`，一般 Mutex 沒有這層保護，不能靠它救你。選項 A 把 Mutex 當成了 Binary Semaphore——Semaphore 才允許任何人 give，Mutex 不行。選項 D 更不可能，FreeRTOS 不會因此刪除任何 Task；正確做法只有一個：讓持有者 Task A 自己 give。"
+    },
+    {
+      "q": "兩個 Task 都要透過同一條 I2C 匯流排讀取各自的感測器，為了避免兩筆 I2C 通訊互相插隊打斷，應該用什麼？",
+      "options": [
+        "Mutex：take → 讀感測器 → give",
+        "Binary Semaphore（初始值 0）：take → 讀感測器 → give",
+        "vTaskSuspendAll() 暫停整個排程器再讀",
+        "把其中一個 Task 的優先權調到最高"
+      ],
+      "answer": 0,
+      "explain": "I2C 匯流排是「一次只能一個 Task 使用」的共享資源，正是 Mutex 的主場：take 鎖門 → 完成整筆 I2C 交易 → give 開門，而且 Mutex 的優先權繼承能避免高優先權 Task 被低優先權持鎖者卡太久。選項 B 的 Binary Semaphore 初始值是 0，第一個 take 的 Task 會直接 Blocked，根本進不了臨界區——它是同步工具不是互斥工具，方向就用錯了。選項 C 的 `vTaskSuspendAll()` 會把整個排程器停掉，殺雞用核彈：一筆 1ms 的 I2C 傳輸就讓全系統的 Task 都停擺 1ms，連不相干的 Task 都被牽連。選項 D 沒有解決問題：只要仍會發生 Task 切換，兩筆 I2C 交易照樣可能互相插隊。"
+    },
+    {
+      "q": "面試題：「保護共享資源時，為什麼建議用 Mutex 而不是 Binary Semaphore？」最完整正確的回答是？",
+      "options": [
+        "因為 Mutex 的 take/give 執行速度比較快",
+        "因為 Binary Semaphore 只能在 ISR 中使用，不能用在 Task 裡",
+        "因為 Mutex 的控制結構比較精簡，佔用的記憶體比較少",
+        "因為 Mutex 有優先權繼承，且遵守持有者規則不會被誤釋放"
+      ],
+      "answer": 3,
+      "explain": "標準答案有兩個重點：第一，Mutex 內建**優先權繼承**，能減輕優先權反轉——1997 年火星探路者號就是靠遠端開啟這個功能才停止不斷重開機；第二，Mutex 遵守**誰 take 誰 give**的持有者規則：核心用 `pxMutexHolder` 追蹤持有者，非持有者 give 屬於非法操作，開啟 `configASSERT()` 時會當場被斷言抓到（遞迴 Mutex 的 `xSemaphoreGiveRecursive()` 更會直接回傳 `pdFAIL`），能有效防止別人正在用的資源被誤開鎖。選項 A 錯：兩者的 take/give 都在同一個數量級（幾 μs），效能不是選擇的理由。選項 B 錯：Binary Semaphore 在 Task 中完全可用，它本來就是給 Task 之間同步用的。選項 C 錯：Mutex 因為要多記持有者與優先權繼承的資訊，記憶體用量只會略多、不會更少（兩者都在 80 bytes 左右的等級）。"
+    }
+  ]
+}

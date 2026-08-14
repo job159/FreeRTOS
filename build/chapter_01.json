@@ -1,0 +1,330 @@
+{
+  "id": "basics",
+  "num": 1,
+  "title": "基礎篇：Task 是什麼",
+  "subtitle": "Task 就是一個永不結束的函式：學會用 xTaskCreate() 讓一顆 MCU 同時顧好幾件事",
+  "blocks": [
+    {
+      "type": "h3",
+      "text": "Task：讓一顆 MCU「同時」做很多件事"
+    },
+    {
+      "type": "p",
+      "text": "一顆 MCU 只有一個 CPU 核心，一次只能執行一行指令。但你的專案往往要「同時」做很多事：每 500ms 閃一次 LED、每 1000ms 讀一次溫度感測器、隨時回應按鈕。FreeRTOS 的解法就是 **Task（任務）**：把每件事寫成一個獨立的函式，交給**排程器（Scheduler）**用極快的速度輪流執行，快到人類看起來像同時進行。"
+    },
+    {
+      "type": "analogy",
+      "title": "🍳 類比：一個廚師顧四個火爐",
+      "text": "餐廳只有一位廚師（CPU），但爐子上同時有四鍋菜（四個 Task）。厲害的廚師不會站在湯鍋前傻等 10 分鐘——他攪兩下湯、設好計時器（vTaskDelay），轉身去翻煎魚、再去切菜。計時器一響（tick 中斷），他馬上回來顧湯。每鍋菜都覺得「廚師專門在照顧我」，其實廚師只是切換得夠快。FreeRTOS 的排程器就是這位廚師的大腦：決定下一秒該顧哪一鍋。"
+    },
+    {
+      "type": "p",
+      "text": "一個標準的 Task 有兩個必備要素：**（1）無限迴圈** `for (;;)`——因為菜要一直顧，事情永遠做不完；**（2）`vTaskDelay()`**——做完這一輪的工作後主動「睡覺」，把 CPU 讓給其他 Task。少了第二點，就會變成霸佔爐子的壞廚師。"
+    },
+    {
+      "type": "code",
+      "variant": "bad",
+      "title": "❌ 錯誤：用空迴圈「數羊」等時間（忙等，Busy-Waiting）",
+      "code": "void blink_task(void *pvParameters)\n{\n    for (;;)\n    {\n        led_toggle();   /* 切換 LED 亮滅 */\n\n        /* 用空迴圈燒掉大約 500ms：CPU 使用率 100%！ */\n        for (volatile uint32_t i = 0; i < 4000000; i++)\n        {\n            /* 什麼都不做，純粹浪費 CPU 週期 */\n        }\n    }\n}"
+    },
+    {
+      "type": "code",
+      "variant": "good",
+      "title": "✅ 正確：用 vTaskDelay() 睡覺，把 CPU 讓出來",
+      "code": "void blink_task(void *pvParameters)\n{\n    for (;;)\n    {\n        led_toggle();   /* 切換 LED 亮滅 */\n\n        /* 告訴排程器：我要睡 500ms，這段時間 CPU 讓給別人 */\n        vTaskDelay(pdMS_TO_TICKS(500));\n    }\n}"
+    },
+    {
+      "type": "warn",
+      "title": "⚠️ 常見陷阱：忙等迴圈會「餓死」其他 Task",
+      "text": "忙等版本的 Task 在等待期間仍然處於 Running / Ready 狀態，CPU 使用率 100%。所有**優先權比它低**的 Task 完全分不到 CPU（被餓死，Starvation）；同優先權的 Task 也只能分到一半時間。而 vTaskDelay() 會把 Task 切到 **Blocked（阻塞）** 狀態，排程器直接跳過它，500ms 內一奈秒 CPU 都不佔。這是初學者從 Arduino 的 delay() 思維轉到 RTOS 最重要的觀念轉換。"
+    },
+    {
+      "type": "h3",
+      "text": "xTaskCreate()：用六個參數把 Task 生出來"
+    },
+    {
+      "type": "p",
+      "text": "寫好 Task 函式只是「食譜」，還要用 `xTaskCreate()` 正式「開爐」。下面是一個完整、可編譯的範例：建立兩個 Task，一個閃 LED、一個印訊息。"
+    },
+    {
+      "type": "code",
+      "variant": "good",
+      "title": "✅ 正確：完整建立兩個 Task 的程式",
+      "code": "#include \"FreeRTOS.h\"\n#include \"task.h\"\n#include <stdio.h>\n\n/* Task 1：每 500ms 閃一次 LED */\nvoid blink_task(void *pvParameters)\n{\n    for (;;)\n    {\n        led_toggle();\n        vTaskDelay(pdMS_TO_TICKS(500));\n    }\n}\n\n/* Task 2：每 1000ms 印一次訊息 */\nvoid print_task(void *pvParameters)\n{\n    int count = 0;\n    for (;;)\n    {\n        printf(\"hello #%d\\n\", count++);\n        vTaskDelay(pdMS_TO_TICKS(1000));\n    }\n}\n\nint main(void)\n{\n    hardware_init();   /* 時脈、GPIO、UART 初始化 */\n\n    /*          函式指標     名稱     Stack  參數  優先權 Handle */\n    xTaskCreate(blink_task, \"BLINK\", 128,   NULL, 2,    NULL);\n    xTaskCreate(print_task, \"PRINT\", 128,   NULL, 1,    NULL);\n\n    vTaskStartScheduler();   /* 啟動排程器：正常情況不會返回 */\n\n    for (;;);   /* 只有 heap 不足、啟動失敗才會走到這裡 */\n}"
+    },
+    {
+      "type": "list",
+      "items": [
+        "第 1 參數 `pvTaskCode`：Task 函式的**函式指標**，直接寫函式名稱即可（如 `blink_task`）。函式原型必須是 `void 函式名(void *pvParameters)`。",
+        "第 2 參數 `pcName`：給人看的**名稱字串**（如 \"BLINK\"），只用於除錯工具顯示，長度上限是 configMAX_TASK_NAME_LEN（預設 16 字元），超過會被截斷。",
+        "第 3 參數 `usStackDepth`：這個 Task 專屬的 **Stack 深度**，單位是 **word 不是 byte**！在 32 位元 MCU 上 1 word = 4 bytes，所以填 128 代表 128 × 4 = 512 bytes。",
+        "第 4 參數 `pvParameters`：要**傳給 Task 的參數**，型別是 `void *`，可以傳任何資料的指標；不需要就填 NULL。",
+        "第 5 參數 `uxPriority`：**優先權**，0 最低（tskIDLE_PRIORITY），數字越大優先權越高，上限是 configMAX_PRIORITIES - 1。",
+        "第 6 參數 `pxCreatedTask`：回填 **TaskHandle_t** 的指標，之後想刪除或暫停這個 Task 時要用；不需要就填 NULL。",
+        "回傳值：成功回傳 `pdPASS`；heap 不足配置不出 TCB 和 Stack 時回傳 `errCOULD_NOT_ALLOCATE_REQUIRED_MEMORY`。"
+      ]
+    },
+    {
+      "type": "warn",
+      "title": "⚠️ 常見陷阱：Stack 深度的單位是 word，不是 byte！",
+      "text": "這是 xTaskCreate() 最容易踩的坑。`usStackDepth` 填 128，在 32 位元 MCU（STM32、ESP32 等）上實際配置的是 128 × 4 = **512 bytes**。反過來說，如果你想給 Task 2048 bytes 的 Stack，應該填 2048 / 4 = **512**，而不是 2048——填 2048 會配出 8192 bytes，一下子吃掉 4 倍記憶體，幾個 Task 就把 heap 吃光了。（注意：ESP-IDF 的 xTaskCreate 是例外，它的單位改成了 byte，跨平台時要特別確認。）"
+    },
+    {
+      "type": "diagram",
+      "title": "兩個 Task 在 RAM 中的配置（以 128KB RAM 的 STM32 為例）",
+      "text": "0x20020000  <- RAM high address\n  +------------------------------+\n  |  FreeRTOS Heap (15360 B)     |\n  |  +------------------------+  |\n  |  | print_task Stack       |  |\n  |  | 128 words = 512 B      |  |\n  |  +------------------------+  |\n  |  | print_task TCB ~92 B   |  |\n  |  +------------------------+  |\n  |  | blink_task Stack       |  |\n  |  | 128 words = 512 B      |  |\n  |  +------------------------+  |\n  |  | blink_task TCB ~92 B   |  |\n  |  +------------------------+  |\n  |  | (free heap ...)        |  |\n  |  +------------------------+  |\n  +------------------------------+\n  |  .data / .bss (global vars)  |\n  +------------------------------+\n0x20000000  <- RAM low address\n\nxTaskCreate() = heap 中配置 Stack + TCB\nTCB (Task Control Block) = Task 的身分證：\n記錄名稱、優先權、Stack 指標等資訊"
+    },
+    {
+      "type": "h3",
+      "text": "優先權：數字越大，越大牌"
+    },
+    {
+      "type": "p",
+      "text": "FreeRTOS 的規則是：**數字小 = 優先權低，數字大 = 優先權高**。`tskIDLE_PRIORITY` 等於 0，是保留給 Idle Task（閒置任務）的最低優先權。這一點和很多老牌 RTOS（例如 μC/OS-II 的 0 是最高）**剛好相反**，換平台時最容易搞混，一定要記牢。"
+    },
+    {
+      "type": "compare",
+      "title": "優先權規則對照：FreeRTOS vs 其他 RTOS",
+      "headers": ["比較項目", "FreeRTOS", "μC/OS-II 等老牌 RTOS"],
+      "rows": [
+        ["數字 0 代表", "最低優先權（Idle Task）", "最高優先權"],
+        ["數字越大", "優先權越高", "優先權越低"],
+        ["可用範圍", "0 到 configMAX_PRIORITIES - 1", "依系統而定"],
+        ["同優先權多個 Task", "允許，時間片輪轉", "多半不允許重複"]
+      ]
+    },
+    {
+      "type": "p",
+      "text": "排程規則只有兩條：**（1）搶佔**：只要有更高優先權的 Task 進入 Ready 狀態，正在跑的低優先權 Task 會**立刻**被踢下 CPU，連當前那行程式都可能只執行到一半。**（2）時間片輪轉**：多個**同優先權**的 Ready Task 會在每次 tick 中斷（預設每 1ms 一次）輪流交棒，公平分享 CPU。"
+    },
+    {
+      "type": "timeline",
+      "title": "搶佔實況：high_task（優先權 3）vs low_task（優先權 1）",
+      "rows": [
+        { "t": "0ms", "event": "high_task 呼叫 vTaskDelay(pdMS_TO_TICKS(100)) → Blocked；low_task 遞補上 CPU → Running" },
+        { "t": "0~100ms", "event": "low_task Running：連續執行背景運算，獨佔 CPU" },
+        { "t": "100ms", "event": "tick 中斷發現 high_task 延遲到期 → high_task Blocked → Ready → 立刻搶佔！low_task Running → Ready" },
+        { "t": "100ms", "event": "high_task Ready → Running：切換 LED，只花 0.2ms" },
+        { "t": "100.2ms", "event": "high_task 再呼叫 vTaskDelay(pdMS_TO_TICKS(100)) → Blocked；low_task Ready → Running 從被中斷的那行繼續" },
+        { "t": "200ms", "event": "同樣的搶佔再次上演，每 100ms 循環一次" }
+      ]
+    },
+    {
+      "type": "tip",
+      "title": "💡 記住",
+      "text": "高優先權 Task 一定要有 Blocked 的機會（vTaskDelay、等佇列等），否則它永遠 Ready，低優先權 Task 一輩子分不到 CPU。設計原則：**越緊急、執行時間越短的工作給越高優先權**；跑很久的背景運算放低優先權。"
+    },
+    {
+      "type": "h3",
+      "text": "vTaskStartScheduler()：一去不回的單程票"
+    },
+    {
+      "type": "p",
+      "text": "`vTaskStartScheduler()` 會啟動排程器：建立 Idle Task、設定 tick 計時器、把 CPU 交給最高優先權的 Ready Task。從這一刻起，CPU 的控制權**永遠**屬於排程器和各個 Task，`main()` 再也拿不回來——所以寫在它後面的程式碼**永遠不會執行**。唯一的例外：heap 記憶體不足，連 Idle Task 都建不出來，啟動失敗才會返回。"
+    },
+    {
+      "type": "code",
+      "variant": "bad",
+      "title": "❌ 錯誤：以為 vTaskStartScheduler() 之後的程式碼會執行",
+      "code": "int main(void)\n{\n    xTaskCreate(blink_task, \"BLINK\", 128, NULL, 1, NULL);\n\n    vTaskStartScheduler();\n\n    /* 以下三行永遠不會執行（除非啟動失敗）！ */\n    printf(\"排程器啟動完成！\\n\");   /* 印不出來 */\n    log_init();                      /* 不會被呼叫 */\n    watchdog_start();                /* 看門狗永遠沒開 */\n}"
+    },
+    {
+      "type": "tip",
+      "title": "💡 記住",
+      "text": "所有初始化（硬體、xTaskCreate、佇列建立）都要放在 vTaskStartScheduler() **之前**。它後面通常只放一個 `for (;;);` 空迴圈，當作「啟動失敗時的停屍間」——如果程式跑到那裡，代表 configTOTAL_HEAP_SIZE 設太小，連 Idle Task 需要的記憶體都配不出來。"
+    },
+    {
+      "type": "h3",
+      "text": "Task 絕對不能 return"
+    },
+    {
+      "type": "p",
+      "text": "Task 函式和一般函式最大的差別：它**沒有地方可以 return 回去**。一般函式 return 時會從 Stack 取出返回位址跳回呼叫者；但 Task 是排程器直接啟動的，Stack 上根本沒有合法的返回位址。在 FreeRTOS V10+ 中，Task 若執行到結尾，會落入內部的錯誤處理函式 `prvTaskExitError()`，觸發 `configASSERT()` 讓系統當機停住。如果一個 Task 的任務真的完成了，正確做法是呼叫 `vTaskDelete(NULL)` 刪除自己。"
+    },
+    {
+      "type": "code",
+      "variant": "bad",
+      "title": "❌ 錯誤：一次性的初始化 Task 用 return 結束",
+      "code": "void setup_task(void *pvParameters)\n{\n    sensor_init();          /* 初始化感測器，只需做一次 */\n    printf(\"init ok\\n\");\n    return;                 /* 落入 prvTaskExitError()，\n                               觸發 configASSERT 當機！ */\n}"
+    },
+    {
+      "type": "code",
+      "variant": "good",
+      "title": "✅ 正確：用 vTaskDelete(NULL) 刪除自己",
+      "code": "void setup_task(void *pvParameters)\n{\n    sensor_init();          /* 初始化感測器，只需做一次 */\n    printf(\"init ok\\n\");\n\n    /* NULL = 刪除「自己」。TCB 和 512 bytes 的 Stack\n       之後會由 Idle Task 回收，還給 heap */\n    vTaskDelete(NULL);\n}"
+    },
+    {
+      "type": "h3",
+      "text": "vTaskDelay(1000) 和 vTaskDelay(pdMS_TO_TICKS(1000)) 不一樣！"
+    },
+    {
+      "type": "p",
+      "text": "`vTaskDelay()` 的參數單位是 **tick（滴答數）**，不是毫秒。一秒有幾個 tick 由 `configTICK_RATE_HZ` 決定：設 1000 表示每 1ms 一個 tick，設 100 表示每 10ms 一個 tick。直接寫 `vTaskDelay(1000)` 的意思是「睡 1000 個 tick」，實際時間會隨設定改變；而巨集 `pdMS_TO_TICKS(1000)` 會用公式 `(1000 × configTICK_RATE_HZ) / 1000` 自動換算，不管 tick 頻率怎麼設都是睡 1000ms。"
+    },
+    {
+      "type": "compare",
+      "title": "同一行程式，tick 頻率不同，睡的時間差 10 倍",
+      "headers": ["寫法", "configTICK_RATE_HZ = 1000", "configTICK_RATE_HZ = 100"],
+      "rows": [
+        ["vTaskDelay(1000)", "1000 tick × 1ms = 1000ms", "1000 tick × 10ms = 10000ms（10 秒！）"],
+        ["vTaskDelay(pdMS_TO_TICKS(1000))", "換算成 1000 tick = 1000ms", "換算成 100 tick = 1000ms"]
+      ]
+    },
+    {
+      "type": "tip",
+      "title": "💡 記住",
+      "text": "永遠寫 `vTaskDelay(pdMS_TO_TICKS(毫秒數))`，把「換算 tick」這件事交給巨集。這樣就算日後把 configTICK_RATE_HZ 從 1000 改成 100（省電常見做法），所有延遲時間依然正確，一行程式都不用改。"
+    },
+    {
+      "type": "interview",
+      "q": "請用 30 秒說明 FreeRTOS 的 Task 是什麼？建立時要注意什麼？",
+      "a": "Task 是 FreeRTOS 排程的基本單位，本質上是一個帶無限迴圈的 C 函式，每個 Task 擁有自己獨立的 Stack 和 TCB。用 xTaskCreate() 建立時要注意三件事：第一，Stack 深度的單位是 word 不是 byte，在 32 位元 MCU 上填 128 實際是 512 bytes；第二，優先權數字越大越高、0 是 Idle Task 的最低優先權，這和很多老牌 RTOS 相反；第三，Task 內部必須用 vTaskDelay() 等 API 進入 Blocked 狀態讓出 CPU，絕不能忙等，也絕不能 return——不需要的 Task 要用 vTaskDelete(NULL) 刪除自己。最後所有 Task 建好後呼叫 vTaskStartScheduler() 啟動排程器，它正常情況下不會返回。"
+    }
+  ],
+  "questions": [
+    {
+      "q": "FreeRTOS 的 Task 本質上是什麼？",
+      "options": [
+        "一個帶無限迴圈的 C 函式，由排程器輪流執行",
+        "一個獨立編譯、獨立燒錄、與核心分放在不同快閃記憶體區段的執行檔",
+        "一種掛在中斷向量表上、只在硬體中斷發生時才執行的中斷服務常式（ISR）",
+        "一個執行一次就自動結束並把記憶體歸還給系統的普通函式"
+      ],
+      "answer": 0,
+      "explain": "Task 就是一個原型為 `void 函式名(void *pvParameters)`、內部帶 `for (;;)` 無限迴圈的 C 函式，排程器透過快速切換（例如每 1ms 一次 tick）讓多個 Task 看起來同時執行。選項 B 錯誤：所有 Task 和 FreeRTOS 核心編譯在**同一個**執行檔裡，一起燒錄進 MCU。選項 C 錯誤：ISR 是由硬體中斷觸發的另一種機制，Task 是由排程器管理的；兩者的 API 甚至要分開用（如 xQueueSendFromISR）。選項 D 錯誤：Task 正好相反——它**不能**自然結束，執行到函式結尾會觸發 configASSERT 當機。"
+    },
+    {
+      "q": "在 32 位元 MCU（如 STM32）上執行以下程式，blink_task 實際分到多大的 Stack？",
+      "code": "xTaskCreate(blink_task,  /* Task 函式 */\n            \"BLINK\",     /* 名稱 */\n            128,         /* Stack 深度 */\n            NULL,        /* 參數 */\n            1,           /* 優先權 */\n            NULL);       /* Handle */",
+      "options": [
+        "128 bytes",
+        "256 bytes",
+        "512 bytes",
+        "1024 bytes"
+      ],
+      "answer": 2,
+      "explain": "`usStackDepth` 的單位是 **word（字組）**，不是 byte。32 位元 MCU 上 1 word = 4 bytes，所以 128 words × 4 = **512 bytes**。選項 A 是把單位誤認成 byte 的經典錯誤；選項 B 是誤以為 1 word = 2 bytes（那是 16 位元 MCU 的情況）；選項 D 則是多乘了一倍。實務上這個坑的反向更危險：想給 2048 bytes 卻填 2048，結果配出 8192 bytes，heap 瞬間被吃掉 4 倍。",
+      "explainDiagram": "usStackDepth = 128 (單位: word)\n32 位元 MCU: 1 word = 4 bytes\n\n  128 words x 4 bytes/word = 512 bytes\n\n想要 2048 bytes 的 Stack?\n  2048 / 4 = 512  → 應填 512，不是 2048！"
+    },
+    {
+      "q": "關於 FreeRTOS 的優先權，下列敘述何者正確？",
+      "options": [
+        "數字越小優先權越高，0 是最高優先權（和 μC/OS-II 的慣例一致）",
+        "數字越大優先權越高，0 是最低優先權",
+        "優先權在 xTaskCreate() 設定後就固定了，執行期間無法再更改",
+        "每個優先權只能分配給一個 Task，重複指定會導致建立失敗"
+      ],
+      "answer": 1,
+      "explain": "FreeRTOS 規定**數字大 = 優先權高**，`tskIDLE_PRIORITY`（值為 0）是保留給 Idle Task 的最低優先權，可用最高值是 configMAX_PRIORITIES - 1。選項 A 是 μC/OS-II 等老牌 RTOS 的規則，和 FreeRTOS **剛好相反**，跨平台時最容易搞混。選項 C 錯誤：執行期間可以用 `vTaskPrioritySet()` 動態改變優先權。選項 D 錯誤：FreeRTOS 允許多個 Task 同優先權，它們會以時間片輪轉（每個 tick 換手一次）公平分享 CPU。"
+    },
+    {
+      "q": "執行以下程式，printf 那一行什麼時候會被執行？",
+      "code": "int main(void)\n{\n    hardware_init();\n    xTaskCreate(blink_task, \"BLINK\", 128, NULL, 1, NULL);\n\n    vTaskStartScheduler();\n\n    printf(\"scheduler started!\\n\");   /* 這一行？ */\n    for (;;);\n}",
+      "options": [
+        "排程器啟動成功後、第一個 Task 開始執行之前，會先執行一次",
+        "每次 tick 中斷發生時執行一次",
+        "正常情況不會執行，只有排程器啟動失敗才會走到",
+        "會在 Idle Task 沒事做、CPU 閒置時被排程器呼叫執行"
+      ],
+      "answer": 2,
+      "explain": "`vTaskStartScheduler()` 是一張單程票：它建立 Idle Task、啟動 tick 計時器後就把 CPU 永久交給排程器，**不會返回** main()，所以後面的 printf 正常情況永遠印不出來。唯一的例外是 configTOTAL_HEAP_SIZE 太小、連 Idle Task 的 TCB 和 Stack 都配置不出來，啟動失敗函式才會返回——所以看到這行字反而代表系統出事了。選項 A 誤解了「啟動成功」的行為，成功時控制權直接給了 blink_task 和 Idle Task。選項 B 和 D 混淆了 tick 中斷與 Idle Task 的職責，它們執行的是排程器內部的程式碼，不是 main() 剩下的部分。因此所有初始化工作都必須放在 vTaskStartScheduler() **之前**。"
+    },
+    {
+      "q": "以下 Task 會造成什麼問題？（系統中另有優先權 1 的 sensor_task 和優先權 2 的 log_task）",
+      "code": "void bad_task(void *pvParameters)   /* 優先權 2 */\n{\n    for (;;)\n    {\n        led_toggle();\n        /* 用空迴圈等待約 500ms */\n        for (volatile uint32_t i = 0; i < 4000000; i++)\n        {\n        }\n    }\n}",
+      "options": [
+        "沒有問題，空迴圈同樣會消耗掉 500ms，效果和 vTaskDelay() 一樣，只是寫法比較土",
+        "sensor_task 完全餓死，log_task 只能分到約一半的 CPU",
+        "空迴圈執行期間 bad_task 會被排程器切到 Blocked 狀態，其他 Task 照常輪流執行",
+        "編譯器會直接報錯，因為 FreeRTOS 禁止空迴圈"
+      ],
+      "answer": 1,
+      "explain": "忙等（busy-waiting）期間 bad_task 始終處於 Running / Ready 狀態，CPU 使用率 100%。排程器永遠「先看高優先權」，所以優先權 1 的 sensor_task 一奈秒都分不到（餓死，starvation）；優先權同為 2 的 log_task 靠時間片輪轉還能和 bad_task 每個 tick 換手一次，但也只剩約 50% 的 CPU。選項 C 是關鍵誤解：**只有呼叫 vTaskDelay()、xQueueReceive() 這類 API 才會進入 Blocked**，空迴圈在排程器眼中就是「正在努力工作」。選項 D 錯誤：這段程式完全合法能編譯，錯的是設計不是語法。正確寫法是把空迴圈換成 `vTaskDelay(pdMS_TO_TICKS(500))`，讓 bad_task 睡覺時 CPU 完全讓給其他 Task。",
+      "explainCode": "/* 修正後：500ms 期間 CPU 使用率趨近 0% */\nvoid good_task(void *pvParameters)\n{\n    for (;;)\n    {\n        led_toggle();\n        vTaskDelay(pdMS_TO_TICKS(500));  /* Blocked 500ms */\n    }\n}"
+    },
+    {
+      "q": "某專案設定 configTICK_RATE_HZ = 100，Task 中寫了 `vTaskDelay(1000);`，實際會延遲多久？",
+      "options": [
+        "1000ms——vTaskDelay() 的參數單位本來就是毫秒",
+        "100ms",
+        "10000ms（10 秒）",
+        "1ms"
+      ],
+      "answer": 2,
+      "explain": "`vTaskDelay()` 的參數單位是 **tick**，不是毫秒。configTICK_RATE_HZ = 100 代表每秒 100 個 tick，即每個 tick 長 10ms，所以 1000 個 tick = 1000 × 10ms = **10000ms（10 秒）**。選項 A 是誤以為參數單位是毫秒——只有在 configTICK_RATE_HZ 剛好等於 1000 時，「1 tick = 1ms」才碰巧成立。選項 B 和 D 都是換算方向弄反的結果。正確寫法是 `vTaskDelay(pdMS_TO_TICKS(1000))`，巨集會算出 (1000 × 100) / 1000 = 100 個 tick，不論 tick 頻率怎麼設都精準延遲 1000ms。",
+      "explainDiagram": "configTICK_RATE_HZ = 100\n→ 每秒 100 個 tick → 1 tick = 10ms\n\nvTaskDelay(1000)\n  = 睡 1000 個 tick\n  = 1000 x 10ms = 10000ms = 10 秒 (誤!)\n\nvTaskDelay(pdMS_TO_TICKS(1000))\n  = 睡 (1000 x 100) / 1000 = 100 個 tick\n  = 100 x 10ms = 1000ms = 1 秒 (正確)"
+    },
+    {
+      "q": "一個 FreeRTOS Task 函式執行到結尾直接 return，會發生什麼事？",
+      "options": [
+        "和一般函式一樣正常返回，TCB 和 Stack 自動歸還給 heap",
+        "排程器會讓這個 Task 自動從函式開頭重新執行一次",
+        "排程器會自動把它降級成 Idle Task 繼續利用",
+        "落入錯誤處理函式，觸發 configASSERT() 讓系統停住"
+      ],
+      "answer": 3,
+      "explain": "Task 是排程器直接啟動的，它的 Stack 上**沒有合法的返回位址**，所以 FreeRTOS 在啟動 Task 時就把「返回位置」指向內部的錯誤處理函式 `prvTaskExitError()`，一旦 return 就會觸發 `configASSERT()`，整個系統停在斷言處。選項 A 是一般函式的行為，Task 沒有這種待遇——想結束必須明確呼叫 `vTaskDelete(NULL)`，之後 Idle Task 才會回收它的 TCB 和 Stack。選項 B 和 C 都是不存在的機制，FreeRTOS 不會自動重啟或轉換 Task。所以一次性的初始化工作，結尾一定要寫 `vTaskDelete(NULL)` 而不是 return。",
+      "explainCode": "void setup_task(void *pvParameters)\n{\n    sensor_init();\n    /* return;          ← ❌ 觸發 configASSERT 當機 */\n    vTaskDelete(NULL);  /* ✅ 刪除自己，Idle Task 回收記憶體 */\n}"
+    },
+    {
+      "q": "執行以下程式，print_task 每 500ms 會印出什麼？",
+      "code": "void print_task(void *pvParameters)\n{\n    int led_id = *(int *)pvParameters;   /* 取出參數 */\n    for (;;)\n    {\n        printf(\"LED %d\\n\", led_id);\n        vTaskDelay(pdMS_TO_TICKS(500));\n    }\n}\n\nstatic int led1 = 7;   /* 全域變數 */\n\nint main(void)\n{\n    xTaskCreate(print_task, \"P1\", 128, &led1, 1, NULL);\n    vTaskStartScheduler();\n    for (;;);\n}",
+      "options": [
+        "LED 7",
+        "LED 0",
+        "LED 後面接 led1 的記憶體位址（如 0x20000010）",
+        "編譯錯誤：void * 不能轉成 int *"
+      ],
+      "answer": 0,
+      "explain": "第 4 參數 `pvParameters` 把 `&led1`（全域變數 led1 的位址）傳進 Task；Task 內用 `*(int *)pvParameters` 先把 `void *` 轉型回 `int *` 再解參考，取得值 **7**，所以每 500ms 印出「LED 7」。選項 B 錯誤：只有傳 NULL 又去解參考才可能讀到垃圾或當機，這裡傳的是合法位址。選項 C 混淆了「位址」和「值」：如果寫成 `printf(\"%p\", pvParameters)` 才會印位址，這裡印的是解參考後的內容。選項 D 錯誤：C 語言允許 `void *` 與其他指標型別之間轉換，這正是 pvParameters 設計成 `void *` 的原因——同一個 Task 函式可以接收任何型別的參數。另外注意 led1 是 `static` 全域變數，生命週期涵蓋整個程式，傳它的位址是安全的。"
+    },
+    {
+      "q": "兩個 Task 的優先權都是 2，而且都永遠不會進入 Blocked 狀態（都不呼叫 vTaskDelay 等 API），預設設定下（configUSE_TIME_SLICING = 1）它們會怎麼執行？",
+      "options": [
+        "先建立的那個永遠獨佔 CPU，後建立的一直排不進去而餓死",
+        "排程器在啟動時偵測到優先權衝突，觸發 configASSERT 停機",
+        "兩個都被判定不合法而無法執行，CPU 全部交給 Idle Task",
+        "每次 tick 中斷輪流交棒，各分到約 50% 的 CPU"
+      ],
+      "answer": 3,
+      "explain": "FreeRTOS 對**同優先權**的多個 Ready Task 採用時間片輪轉（Round-Robin with Time Slicing）：每次 tick 中斷（configTICK_RATE_HZ = 1000 時就是每 1ms）排程器會把 CPU 交給同優先權的下一個 Task，所以兩個 Task 各拿到約 50% 的 CPU。選項 A 描述的是「不搶佔又不輪轉」的系統，FreeRTOS 預設 configUSE_PREEMPTION = 1 且 configUSE_TIME_SLICING = 1，不會發生。選項 B 錯誤：同優先權完全合法，不是錯誤狀態。選項 C 錯誤：Idle Task 優先權是 0，只有在**沒有任何**更高優先權 Task 處於 Ready 時才輪得到它；這裡兩個優先權 2 的 Task 一直 Ready，Idle Task 反而完全分不到 CPU。"
+    },
+    {
+      "q": "low_task（優先權 1）正在 Running，此時 high_task（優先權 3）的 vTaskDelay() 剛好到期變成 Ready，接下來會發生什麼？",
+      "options": [
+        "low_task 繼續執行到自己呼叫 vTaskDelay() 為止，high_task 排隊等待",
+        "排程器立刻搶佔：high_task 馬上 Running，low_task 退回 Ready",
+        "兩個 Task 開始以時間片輪轉，各分一半 CPU",
+        "high_task 必須等到下一次 tick 中斷之後的第 2 個 tick 才能執行"
+      ],
+      "answer": 1,
+      "explain": "FreeRTOS 預設開啟搶佔式排程（configUSE_PREEMPTION = 1）：**只要有更高優先權的 Task 變成 Ready，排程器立刻進行 context switch（情境切換）**，low_task 連當前的函式都可能只執行到一半就被切走，狀態從 Running 變回 Ready（注意：不是 Blocked，它隨時可以繼續，只是輪不到）。選項 A 描述的是合作式排程（configUSE_PREEMPTION = 0）的行為，不是預設值。選項 C 錯誤：時間片輪轉只發生在**同優先權**之間，優先權 3 對優先權 1 是純粹的壓制關係。選項 D 錯誤：vTaskDelay 到期本來就是在 tick 中斷裡判定的，判定完排程器馬上切換，不需要再多等。等 high_task 做完事再次呼叫 vTaskDelay() 進入 Blocked，low_task 才會從剛才被中斷的那一行繼續執行。",
+      "explainDiagram": "時間 →\nlow_task  : Running ──┐(被搶佔)   ┌── Running...\n                      ↓           ↑\n            ......... Ready ......│(high 睡了)\nhigh_task : Blocked → Ready → Running → Blocked\n            (delay 到期)  (做完事再 delay)"
+    },
+    {
+      "q": "以下用迴圈建立 3 個 worker Task 的程式，藏著什麼陷阱？",
+      "code": "void worker_task(void *pvParameters)\n{\n    int id = *(int *)pvParameters;   /* 取出自己的編號 */\n    for (;;)\n    {\n        do_work(id);\n        vTaskDelay(pdMS_TO_TICKS(100));\n    }\n}\n\nvoid create_workers(void)\n{\n    for (int i = 0; i < 3; i++)\n    {\n        xTaskCreate(worker_task, \"W\", 128, &i, 1, NULL);\n    }\n}",
+      "options": [
+        "同一個函式 worker_task 不能重複建立 3 個 Task：函式指標重複，第 2 次呼叫就會失敗",
+        "3 個 Task 的名稱都叫 \"W\"：FreeRTOS 把名稱當唯一識別，重名的後兩個會建立失敗",
+        "傳的是區域變數 i 的位址，Task 真正執行時 i 可能已改變或消失",
+        "Stack 深度 128 太小，這種寫法一定會 Stack Overflow"
+      ],
+      "answer": 2,
+      "explain": "`&i` 指向 create_workers() Stack 上的**區域變數**。xTaskCreate() 只是把 Task 排入 Ready，此時排程器可能還沒讓 worker_task 真正執行；等它執行到 `*(int *)pvParameters` 時，迴圈可能已經跑完（i 變成 3）甚至 create_workers() 已返回、i 的記憶體已被別的函式覆蓋——3 個 Task 讀到的可能全是 3，或是垃圾值。選項 A 錯誤：同一個函式建立多個 Task 完全合法，每個 Task 有自己獨立的 Stack，區域變數 id 互不干擾——這正是傳參數區分身分的常見用法。選項 B 錯誤：pcName 只是除錯用的字串，FreeRTOS 不檢查重名。選項 D 錯誤：這個 Task 很輕量，512 bytes 通常足夠，問題不在 Stack 大小。正確解法是把編號放在生命週期夠長的記憶體，例如 `static` 陣列。",
+      "explainCode": "/* ✅ 正確：用 static 陣列，位址永久有效且值不會變 */\nstatic int worker_ids[3] = { 0, 1, 2 };\n\nvoid create_workers(void)\n{\n    for (int i = 0; i < 3; i++)\n    {\n        xTaskCreate(worker_task, \"W\", 128,\n                    &worker_ids[i], 1, NULL);\n    }\n}"
+    },
+    {
+      "q": "（面試題）xTaskCreate() 的回傳值不是 pdPASS，最常見的原因是什麼？該怎麼處理？",
+      "options": [
+        "任務名稱超過 configMAX_TASK_NAME_LEN，系統拒絕建立，改短名稱即可",
+        "heap 不足配置不出 TCB 和 Stack；應調大 configTOTAL_HEAP_SIZE",
+        "優先權超過 configMAX_PRIORITIES - 1 屬於未定義行為，系統直接拒絕建立",
+        "同一個 Task 函式被重複使用造成衝突，必須為每個 Task 寫不同的函式"
+      ],
+      "answer": 1,
+      "explain": "xTaskCreate() 失敗時回傳 `errCOULD_NOT_ALLOCATE_REQUIRED_MEMORY`，原因幾乎都是 **heap 不足**：每建一個 Task 要從 FreeRTOS heap 配置 Stack（例如 128 words = 512 bytes）加上 TCB（約 92 bytes），heap 總量由 configTOTAL_HEAP_SIZE 決定，Task 一多就可能配不出來。正確習慣是**每次都檢查回傳值**，失敗時停下來處理，而不是默默繼續跑一個缺了 Task 的系統。選項 A 錯誤：名稱太長只會被**截斷**，不會造成失敗。選項 C 錯誤：優先權超標會被自動**壓到** configMAX_PRIORITIES - 1，同樣不會失敗。選項 D 錯誤：同一個函式建立多個 Task 是合法且常見的做法。",
+      "explainCode": "BaseType_t result;\n\nresult = xTaskCreate(blink_task, \"BLINK\", 128,\n                     NULL, 2, NULL);\nif (result != pdPASS)\n{\n    /* heap 不足：調大 configTOTAL_HEAP_SIZE，\n       或檢查是否有 Task 的 Stack 要得太大 */\n    error_handler();\n}"
+    }
+  ]
+}

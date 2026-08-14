@@ -1,0 +1,307 @@
+{
+  "id": "eventgroup",
+  "num": 6,
+  "title": "Event Group 篇：等多個條件",
+  "subtitle": "一次等多個事件的 AND / OR 組合：用 24 個 event bit 當旗子，條件湊齊才出發",
+  "blocks": [
+    {
+      "type": "h3",
+      "text": "為什麼需要 Event Group？因為你等的常常不只一件事"
+    },
+    {
+      "type": "p",
+      "text": "前幾章學的工具都是「等一件事」：Binary Semaphore 等一個通知、Queue 等一筆資料。但真實專案裡，一個 Task 常常要等**好幾件事的組合**才動作。例如物聯網裝置的初始化 Task：要等「WiFi 連上」**而且**「感測器校正完成」才能開始上傳資料；或監控 Task 要等「按鈕被按」**或**「溫度警報」任一個發生就要處理。用 Semaphore 硬湊會很難看，這正是 **Event Group** 出場的時機。"
+    },
+    {
+      "type": "analogy",
+      "title": "🚌 類比：等公車的兩種等法",
+      "text": "OR 等法：你要去市區，235 或 237 都會到，**任一班先來就上車**——這就是 xWaitForAllBits = pdFALSE，多個事件裡任一個成立就醒來。AND 等法：你和朋友約好出遊，要等「便當買好了」**和**「朋友到了」兩件事**都成立**才出發，只有便當沒朋友不能走，只有朋友沒便當也不能走——這就是 xWaitForAllBits = pdTRUE，全部到齊才醒。Event Group 就是讓你一句話同時表達這兩種等法的工具。"
+    },
+    {
+      "type": "h3",
+      "text": "Event Group 的長相：24 支事件旗子"
+    },
+    {
+      "type": "p",
+      "text": "一個 Event Group 的核心就是一個 `EventBits_t` 變數，在 32 位元 MCU（`configUSE_16_BIT_TICKS = 0`）上是 32 bits，但**高 8 位（bit 24 ~ bit 31）保留給 FreeRTOS 核心自己用**，所以你可用的是 **bit 0 ~ bit 23，共 24 個 event bit**。每個 bit 就是一支旗子：0 = 事件還沒發生，1 = 事件發生了。習慣上用 `#define` 搭配左移運算子幫每支旗子取名字。"
+    },
+    {
+      "type": "code",
+      "variant": "neutral",
+      "title": "🏁 定義事件旗子並建立 Event Group",
+      "code": "#include \"FreeRTOS.h\"\n#include \"event_groups.h\"\n\n/* 一個 bit 代表一件事，用巨集取好記的名字 */\n#define BIT_WIFI    (1 << 0)   /* bit 0 = 0x01：WiFi 連上了   */\n#define BIT_SENSOR  (1 << 1)   /* bit 1 = 0x02：感測器就緒     */\n#define BIT_SDCARD  (1 << 2)   /* bit 2 = 0x04：SD 卡掛載完成  */\n#define BIT_BUTTON  (1 << 3)   /* bit 3 = 0x08：按鈕被按下     */\n\nEventGroupHandle_t xInitEvents;   /* Event Group 的把手 */\n\nvoid prvSetup(void)\n{\n    /* 從 FreeRTOS heap 配置控制結構，約 24 bytes */\n    xInitEvents = xEventGroupCreate();\n\n    if (xInitEvents == NULL) {\n        /* heap 剩餘空間不足，建立失敗，要處理！ */\n    }\n    /* 剛建立時 24 個 bit 全部是 0（事件都還沒發生） */\n}"
+    },
+    {
+      "type": "diagram",
+      "title": "EventBits_t 的 bit 配置與記憶體位置",
+      "text": "EventBits_t（32 位元，configUSE_16_BIT_TICKS = 0）\n\n bit31         bit24 bit23                  bit0\n +----------------+---------------------------+\n |  高 8 位保留   |  可用的 24 個 event bit   |\n |  （核心自用）  |  bit23 ~ bit1 ~ bit0      |\n +----------------+---------------------------+\n\nEvent Group 本體放在 heap（低位址 0x20000000 起）：\n\n 0x20001000 +---------------------------+\n            | uxEventBits = 0x00000003  | <- 旗子們\n            | xTasksWaitingForBits 清單 | <- 誰在等\n 0x20001018 +---------------------------+ 共約 24 bytes\n\n uxEventBits = 0x03 = 0b011\n → bit0(WiFi) 與 bit1(Sensor) 都已立旗"
+    },
+    {
+      "type": "h3",
+      "text": "三大 API：Create、SetBits、WaitBits"
+    },
+    {
+      "type": "p",
+      "text": "Event Group 最常用的就三個函式：`xEventGroupCreate()` 建立、`xEventGroupSetBits()` 立旗（把指定的 bit 設成 1）、`xEventGroupWaitBits()` 等旗。其中 **WaitBits 有四個關鍵參數**，每一個都會出現在考題和面試裡，務必逐一搞懂："
+    },
+    {
+      "type": "list",
+      "items": [
+        "參數 2 `uxBitsToWaitFor`：要等哪些 bits？例如 `BIT_WIFI | BIT_SENSOR`（0x03）就是同時關心 bit0 和 bit1。",
+        "參數 3 `xClearOnExit`：等到之後，要不要**自動把等到的那些 bit 清回 0**？pdTRUE = 醒來順手降旗（一次性事件常用）；pdFALSE = 旗子留著（讓其他 Task 也看得到）。",
+        "參數 4 `xWaitForAllBits`：pdTRUE = **AND**，全部 bit 都到齊才醒（等便當 + 朋友）；pdFALSE = **OR**，任一個 bit 到就醒（235 或 237 任一班）。",
+        "參數 5 `xTicksToWait`：最多等多久？`pdMS_TO_TICKS(3000)` 就是 3000ms；`portMAX_DELAY` 是無限等。時間到了條件還沒成立也會醒來——所以回傳值一定要檢查（後面詳談）。"
+      ]
+    },
+    {
+      "type": "compare",
+      "title": "xWaitForAllBits：AND 還是 OR？",
+      "headers": ["比較項目", "pdTRUE（AND）", "pdFALSE（OR）"],
+      "rows": [
+        ["公車類比", "等「便當買好」和「朋友到了」都成立才出發", "235 或 237 任一班來了就上車"],
+        ["醒來條件", "uxBitsToWaitFor 裡的 bit 全部為 1", "uxBitsToWaitFor 裡任一個 bit 為 1"],
+        ["典型用途", "初始化：WiFi AND 感測器都好才開工", "監控：按鈕 OR 警報任一個就處理"],
+        ["等 0x03 時只有 bit0=1", "繼續 Blocked，還不能走", "立刻醒來，回傳值裡 bit0 = 1"]
+      ]
+    },
+    {
+      "type": "h3",
+      "text": "完整範例：等 WiFi AND 感測器都就緒"
+    },
+    {
+      "type": "code",
+      "variant": "good",
+      "title": "✅ 正確：init_task 等兩個事件到齊才開工（AND）",
+      "code": "#include <stdio.h>\n#include \"FreeRTOS.h\"\n#include \"task.h\"\n#include \"event_groups.h\"\n\n#define BIT_WIFI    (1 << 0)                 /* 0x01 */\n#define BIT_SENSOR  (1 << 1)                 /* 0x02 */\n#define BIT_ALL     (BIT_WIFI | BIT_SENSOR)  /* 0x03 */\n\nstatic EventGroupHandle_t xInitEvents;\n\n/* WiFi Task：模擬 500ms 後連上 WiFi */\nvoid wifi_task(void *pvParameters)\n{\n    vTaskDelay(pdMS_TO_TICKS(500));   /* 連線花 500ms */\n    xEventGroupSetBits(xInitEvents, BIT_WIFI);   /* 立旗 bit0 */\n    vTaskDelete(NULL);                /* 任務完成，自我了斷 */\n}\n\n/* Sensor Task：模擬 1200ms 後感測器校正完成 */\nvoid sensor_task(void *pvParameters)\n{\n    vTaskDelay(pdMS_TO_TICKS(1200));  /* 校正花 1200ms */\n    xEventGroupSetBits(xInitEvents, BIT_SENSOR); /* 立旗 bit1 */\n    vTaskDelete(NULL);\n}\n\n/* Init Task：兩件事「都」完成才開始工作 */\nvoid init_task(void *pvParameters)\n{\n    EventBits_t uxBits;\n\n    uxBits = xEventGroupWaitBits(\n        xInitEvents,            /* 等哪個 Event Group      */\n        BIT_ALL,                /* 等 bit0 和 bit1（0x03） */\n        pdTRUE,                 /* xClearOnExit：醒來清旗  */\n        pdTRUE,                 /* pdTRUE = AND 全部到齊   */\n        pdMS_TO_TICKS(3000));   /* 最多等 3000ms           */\n\n    if ((uxBits & BIT_ALL) == BIT_ALL) {\n        printf(\"WiFi + Sensor 都好了，開始上傳資料！\\n\");\n    } else {\n        printf(\"等了 3000ms 還不齊，進入降級模式\\n\");\n    }\n    for (;;) {\n        /* 正式工作迴圈 */\n        vTaskDelay(pdMS_TO_TICKS(1000));\n    }\n}\n\nint main(void)\n{\n    xInitEvents = xEventGroupCreate();\n\n    xTaskCreate(init_task,   \"init\",   256, NULL, 3, NULL);\n    xTaskCreate(wifi_task,   \"wifi\",   128, NULL, 2, NULL);\n    xTaskCreate(sensor_task, \"sensor\", 128, NULL, 2, NULL);\n\n    vTaskStartScheduler();\n    for (;;);   /* 正常不會執行到這裡 */\n}"
+    },
+    {
+      "type": "timeline",
+      "title": "兩個事件在不同時間到齊：init_task 的狀態變化",
+      "rows": [
+        { "t": "0ms", "event": "init_task Running：呼叫 xEventGroupWaitBits(0x03, AND, 3000ms)。此時 uxEventBits = 0x00，條件不成立 → init_task 進入 Blocked" },
+        { "t": "0ms", "event": "wifi_task 與 sensor_task 各自呼叫 vTaskDelay() → 也都 Blocked，CPU 落到 Idle Task" },
+        { "t": "500ms", "event": "wifi_task Blocked → Ready → Running：xEventGroupSetBits(BIT_WIFI)，uxEventBits 變 0x01。AND 條件（0x03）還缺 bit1 → init_task **繼續 Blocked**（便當買好了，但朋友還沒到，不能走！）" },
+        { "t": "1200ms", "event": "sensor_task 醒來：xEventGroupSetBits(BIT_SENSOR)，uxEventBits 變 0x03 → AND 條件成立！" },
+        { "t": "1200ms", "event": "init_task Blocked → Ready，優先權 3 最高 → 立刻 Running。WaitBits 回傳 0x03；因 xClearOnExit = pdTRUE，uxEventBits 被清回 0x00" },
+        { "t": "1200ms+", "event": "init_task 印出「都好了」開始工作。整段等待 1200ms 期間 init_task 不佔 CPU（0% 輪詢浪費）" }
+      ]
+    },
+    {
+      "type": "h3",
+      "text": "回傳值：到底是誰叫醒我？"
+    },
+    {
+      "type": "p",
+      "text": "`xEventGroupWaitBits()` 的回傳值是「**醒來當下** event group 裡的 bits 快照」。魔鬼藏在這裡：醒來有兩種原因——(1) 條件真的成立了；(2) **timeout 時間到了，條件根本沒成立**。兩種情況函式都會正常返回，長得一模一樣！所以醒來後**必須用 `&` 運算子檢查回傳值**，確認旗子是不是真的到齊了。另外，若 xClearOnExit = pdTRUE 且條件有成立，回傳的是「清除前」的值，而且只會清除你有等的那些 bit。"
+    },
+    {
+      "type": "code",
+      "variant": "bad",
+      "title": "❌ 錯誤：不檢查回傳值，timeout 醒來照樣往下衝",
+      "code": "/* init_task 給了 3000ms timeout，卻完全不看回傳值 */\nxEventGroupWaitBits(xInitEvents, BIT_ALL,\n                    pdTRUE,               /* xClearOnExit  */\n                    pdTRUE,               /* AND           */\n                    pdMS_TO_TICKS(3000)); /* 最多等 3000ms */\n\n/* 危險！走到這一行有兩種可能：\n   1. 條件真的成立（WiFi + Sensor 都好了）\n   2. 只是 3000ms 到了，WiFi 可能根本沒連上！\n   分不出來就直接上傳 → 沒網路，資料全丟 */\nupload_sensor_data();   /* 可能在沒 WiFi 的情況下執行！ */"
+    },
+    {
+      "type": "code",
+      "variant": "good",
+      "title": "✅ 正確：用 & 檢查回傳值，分辨誰到了、誰沒到",
+      "code": "EventBits_t uxBits = xEventGroupWaitBits(\n    xInitEvents, BIT_ALL,\n    pdTRUE, pdTRUE,\n    pdMS_TO_TICKS(3000));\n\nif ((uxBits & BIT_ALL) == BIT_ALL) {\n    /* bit0 和 bit1 都是 1 → 條件真的成立 */\n    upload_sensor_data();\n} else if (uxBits & BIT_WIFI) {\n    /* 只有 0x01 → WiFi 好了但感測器逾時 */\n    printf(\"感測器逾時，只回報網路狀態\\n\");\n} else if (uxBits & BIT_SENSOR) {\n    /* 只有 0x02 → 感測器好了但 WiFi 逾時 */\n    printf(\"WiFi 逾時，資料先存 SD 卡\\n\");\n} else {\n    /* 0x00 → 3000ms 內兩個都沒好 */\n    printf(\"初始化完全失敗，重試\\n\");\n}"
+    },
+    {
+      "type": "warn",
+      "title": "⚠️ 常見陷阱：timeout 醒來時，旗子可能不齊",
+      "text": "「函式返回」不等於「條件成立」！設了 timeout 就一定要檢查回傳值。用 AND 等 0x03 但 3000ms 只等到 0x01，WaitBits 一樣會返回、回傳 0x01。另一個細節：**逾時醒來時即使 xClearOnExit = pdTRUE 也不會清除任何 bit**（因為條件沒成立，FreeRTOS 不會動旗子），已立的 bit0 會留在 event group 裡，下次再等就能接著用。"
+    },
+    {
+      "type": "h3",
+      "text": "在中斷（ISR）裡立旗：xEventGroupSetBitsFromISR()"
+    },
+    {
+      "type": "p",
+      "text": "在 ISR 裡**絕對不能**呼叫 `xEventGroupSetBits()`，必須用 `xEventGroupSetBitsFromISR()`。但它和其他 FromISR API 不太一樣：設定 bits 可能一口氣喚醒「不確定數量」的等待 Task，這件事太花時間，不適合在 ISR 裡直接做。所以 FreeRTOS 的做法是：**把「設 bits」這個動作包成一則訊息，丟進 timer command queue，交給 timer daemon task（Tmr Svc）代為執行**。這代表兩件事：(1) 需要 `configUSE_TIMERS = 1` 和 `INCLUDE_xTimerPendFunctionCall = 1`；(2) queue 可能滿，**函式可能失敗，回傳值一定要檢查**。"
+    },
+    {
+      "type": "code",
+      "variant": "good",
+      "title": "✅ 正確：按鈕 ISR 用 FromISR 版本並檢查回傳值",
+      "code": "#define BIT_BUTTON  (1 << 3)   /* 0x08：按鈕被按下 */\n\nvoid EXTI0_IRQHandler(void)   /* 按鈕外部中斷 */\n{\n    BaseType_t xHigherPriorityTaskWoken = pdFALSE;\n    BaseType_t xResult;\n\n    /* 把「設 BIT_BUTTON」包成訊息丟給 timer daemon task */\n    xResult = xEventGroupSetBitsFromISR(\n        xInitEvents,\n        BIT_BUTTON,\n        &xHigherPriorityTaskWoken);\n\n    if (xResult == pdPASS) {\n        /* 訊息成功排入 timer command queue，\n           若 daemon task 優先權較高，離開 ISR 就切過去 */\n        portYIELD_FROM_ISR(xHigherPriorityTaskWoken);\n    } else {\n        /* pdFAIL：timer command queue 滿了，\n           這次按鈕事件「遺失」！至少記個錯誤計數 */\n        ulButtonEventLost++;\n    }\n}"
+    },
+    {
+      "type": "warn",
+      "title": "⚠️ 常見陷阱：ISR 裡用錯版本，或忘了它會失敗",
+      "text": "在 ISR 呼叫非 FromISR 的 `xEventGroupSetBits()`，多數 port 會被 `configASSERT()` 當場抓包，沒開 assert 的話則可能不定時當機——編譯器不會報錯，因為它不知道那是 ISR。另外 `xEventGroupSetBitsFromISR()` 回傳 pdFAIL 時代表 timer command queue（長度由 `configTIMER_QUEUE_LENGTH` 決定，常見設 10）已滿、事件遺失，安全攸關的通知務必檢查回傳值並設計補救機制。"
+    },
+    {
+      "type": "h3",
+      "text": "為什麼不用兩個 Semaphore 等兩件事？"
+    },
+    {
+      "type": "p",
+      "text": "有同學會想：「等兩件事，那我開兩個 Binary Semaphore，`xSemaphoreTake()` 兩次不就好了？」問題有三個。**第一，卡順序**：先 take(WiFi) 再 take(Sensor)，就算感測器 300ms 就好了，你還是得先傻等 WiFi；順序被程式碼寫死。**第二，OR 做不到**：take 一次只能等一個 semaphore，「任一個成立就醒」用 semaphore 根本無法表達，除非每 10ms 輪詢一次——那就浪費 CPU 了。**第三，timeout 難算**：想要「總共最多等 3000ms」得自己把剩餘時間拆給兩次 take，程式又醜又容易錯。Event Group 一次 `xEventGroupWaitBits()` 全部解決。"
+    },
+    {
+      "type": "compare",
+      "title": "兩個 Binary Semaphore vs 一個 Event Group",
+      "headers": ["比較項目", "兩個 Binary Semaphore", "一個 Event Group"],
+      "rows": [
+        ["等 AND", "take 兩次，順序寫死、被第一個卡住", "WaitBits 一次搞定，誰先到都行"],
+        ["等 OR", "做不到（除非輪詢，浪費 CPU）", "xWaitForAllBits = pdFALSE 天生支援"],
+        ["總 timeout", "要自己拆算剩餘時間給兩次 take", "一個 xTicksToWait 參數搞定"],
+        ["記憶體", "2 個 semaphore 約 2 × 80 = 160 bytes", "1 個 event group 約 24 bytes"],
+        ["喚醒行為", "give 一次只放行 1 個 task", "SetBits 廣播：所有條件成立者全部喚醒"],
+        ["可表達事件數", "1 個 semaphore = 1 件事", "1 個 event group = 24 件事"]
+      ]
+    },
+    {
+      "type": "tip",
+      "title": "💡 記住",
+      "text": "Event Group 三句心法：(1) **24 支旗子**（bit 0 ~ bit 23，高 8 位是核心的，別碰）；(2) WaitBits 四參數裡最關鍵的是 **xWaitForAllBits：pdTRUE = AND、pdFALSE = OR**；(3) **回傳值是醒來當下的快照，一定要用 & 檢查**——timeout 醒來時旗子可能不齊。ISR 裡用 FromISR 版本，記得它走 timer daemon task、可能回傳 pdFAIL。事件不帶資料，要帶資料請回去用 Queue。"
+    },
+    {
+      "type": "interview",
+      "q": "請說明 FreeRTOS 的 Event Group 是什麼？什麼情況下你會選它而不是 Semaphore 或 Queue？",
+      "a": "Event Group 是用一組 event bit 做「多事件同步」的機制，在 32 位元系統上有 24 個可用的 bit（bit 0 到 bit 23，高 8 位保留給核心），每個 bit 代表一個事件。Task 用 xEventGroupWaitBits() 等待，透過 xWaitForAllBits 參數選擇 AND（全部到齊才醒）或 OR（任一個就醒）邏輯，並可設定 timeout 和 xClearOnExit 自動清旗；事件方用 xEventGroupSetBits() 立旗，ISR 中則用 xEventGroupSetBitsFromISR()，它會透過 timer daemon task 代為執行，所以要檢查回傳值。回傳值是醒來當下的 bits 快照，必須用 & 檢查條件是否真的成立，因為 timeout 醒來時 bits 可能不齊。當我需要等多個事件的 AND / OR 組合、事件本身不帶資料時就選 Event Group；要傳遞資料用 Queue，單一事件通知或資源計數才用 Semaphore。"
+    }
+  ],
+  "questions": [
+    {
+      "q": "在 32 位元 MCU、`configUSE_16_BIT_TICKS` 設為 0 的情況下，一個 Event Group 有幾個 event bit 可以給應用程式使用？",
+      "options": [
+        "32 個：EventBits_t 是 32 位元，bit 0 ~ bit 31 全部可用",
+        "24 個：高 8 位保留給核心",
+        "16 個：bit 0 ~ bit 15",
+        "8 個：bit 0 ~ bit 7"
+      ],
+      "answer": 1,
+      "explain": "`EventBits_t` 在 32 位元系統上雖然是 32 bits，但 FreeRTOS 核心把**高 8 位（bit 24 ~ bit 31）拿去存內部控制資訊**，所以應用程式只能用低 24 位（bit 0 ~ bit 23）。如果你嘗試 `xEventGroupSetBits(xEvents, 1 << 24)`，會被 `configASSERT()` 當場擋下來。選項 A 錯在忘了保留位；選項 C、D 的數字都不對——不過補充一下，若 `configUSE_16_BIT_TICKS = 1`，`EventBits_t` 會縮成 16 bits，那時可用的就只剩 8 個 bit（bit 0 ~ bit 7），這是選項 D 唯一成立的特殊情境，但題目已指明設為 0。"
+    },
+    {
+      "q": "根據以下巨集定義，`BIT_ALL` 的數值是多少？",
+      "code": "#define BIT_WIFI    (1 << 0)\n#define BIT_SENSOR  (1 << 1)\n#define BIT_SDCARD  (1 << 2)\n#define BIT_ALL     (BIT_WIFI | BIT_SENSOR | BIT_SDCARD)",
+      "options": [
+        "0x03",
+        "0x06",
+        "0x07",
+        "0x08"
+      ],
+      "answer": 2,
+      "explain": "逐個算：`1 << 0` = 0x01（二進位 0b001）、`1 << 1` = 0x02（0b010）、`1 << 2` = 0x04（0b100），三個用 `|`（bitwise OR）合併就是 0b111 = **0x07**。選項 A 的 0x03 只含 bit0 和 bit1，漏了 BIT_SDCARD；選項 B 的 0x06 是 bit1 加 bit2，漏了 BIT_WIFI；選項 D 的 0x08 是 `1 << 3`，是完全不同的第 4 支旗子。這種「一個 bit 一件事、用 OR 組合」的寫法就是 Event Group 的基本功，之後 `uxBitsToWaitFor` 傳的就是這種組合值。",
+      "explainDiagram": "bit:      2    1    0\n         +----+----+----+\nBIT_WIFI |  0 |  0 |  1 | = 0x01\nBIT_SENS |  0 |  1 |  0 | = 0x02\nBIT_SDCA |  1 |  0 |  0 | = 0x04\n         +----+----+----+\nOR 結果  |  1 |  1 |  1 | = 0x07"
+    },
+    {
+      "q": "以下程式中，若目前只有 `BIT_SENSOR`（bit 1）被 set，這個 Task 會發生什麼事？",
+      "code": "uxBits = xEventGroupWaitBits(\n    xEvents,\n    BIT_WIFI | BIT_SENSOR,   /* 等 0x03 */\n    pdTRUE,                  /* xClearOnExit    */\n    pdFALSE,                 /* xWaitForAllBits */\n    portMAX_DELAY);",
+      "options": [
+        "立刻醒來：pdFALSE 是 OR 邏輯，任一 bit 立起來就醒",
+        "繼續 Blocked：WaitBits 要等的兩個 bit 都 set 了才會醒",
+        "立刻返回但回傳 0，表示這次等待失敗",
+        "觸發 hard fault，因為參數組合不合法"
+      ],
+      "answer": 0,
+      "explain": "關鍵在第四個參數 `xWaitForAllBits = pdFALSE`，這是 **OR 邏輯**：就像 235 或 237 公車**任一班來了就上車**，所以 bit1 一立旗，Task 立刻醒來，回傳值是 0x02（醒來當下的快照）。選項 B 描述的是 pdTRUE（AND）的行為，題目不是；選項 C 錯，OR 條件已成立，回傳的是 0x02 不是 0；選項 D 錯，這組參數完全合法。醒來後應該用 `uxBits & BIT_SENSOR` 判斷是感測器叫醒你的，再走對應的處理分支——這正是 OR 模式的標準寫法。"
+    },
+    {
+      "q": "執行以下程式後，`uxBits` 的值和 event group 內部的 bits 各是多少？",
+      "code": "/* 目前 xEvents 內部 bits = 0x00 */\nxEventGroupSetBits(xEvents, BIT_WIFI | BIT_SENSOR);\n/* 內部 bits 變成 0x03 */\n\nuxBits = xEventGroupWaitBits(\n    xEvents,\n    BIT_WIFI,      /* 只等 bit0 */\n    pdTRUE,        /* xClearOnExit    */\n    pdTRUE,        /* xWaitForAllBits */\n    0);",
+      "options": [
+        "uxBits = 0x01（只回報有等的 bit），內部 bits = 0x00 全部被清除",
+        "uxBits = 0x03，內部 bits = 0x02",
+        "uxBits = 0x02，內部 bits = 0x03（什麼都不清）",
+        "uxBits = 0x00，內部 bits = 0x03（逾時所以不清）"
+      ],
+      "answer": 1,
+      "explain": "兩個重點。第一：WaitBits 的回傳值是「**清除前**」的完整快照，所以是 0x03（bit0 和 bit1 都看得到），不是只有你等的 0x01。第二：`xClearOnExit = pdTRUE` **只會清除 `uxBitsToWaitFor` 裡指定的那些 bit**——這裡只等 BIT_WIFI，所以只有 bit0 被清，BIT_SENSOR 沒人等它、原封不動留著，內部 bits 變成 0x02。這個設計讓多個 Task 可以各等各的 bit、各清各的旗，互不干擾。選項 A 錯在以為會全清；選項 C 錯在以為 pdTRUE 不清；選項 D 錯在這裡條件立即成立（bit0 早就是 1），timeout 為 0 也照樣成功返回，不是逾時。"
+    },
+    {
+      "q": "以下程式最大的問題是什麼？",
+      "code": "xEventGroupWaitBits(xInitEvents, BIT_ALL,\n                    pdTRUE, pdTRUE,\n                    pdMS_TO_TICKS(3000));\n\nupload_sensor_data();   /* 開始上傳 */",
+      "options": [
+        "xEventGroupWaitBits 不能傳有限的 timeout，只能用 portMAX_DELAY",
+        "BIT_ALL 不能同時等兩個 bit，一次只能等一個",
+        "WaitBits 之後沒有手動呼叫 xEventGroupClearBits()",
+        "沒檢查回傳值：3000ms 逾時醒來時條件可能根本沒成立，卻直接開始上傳"
+      ],
+      "answer": 3,
+      "explain": "`xEventGroupWaitBits()` 在兩種情況下都會返回：條件成立，或 **3000ms 逾時但條件沒成立**——兩者從「函式返回了」這件事上完全分不出來。若 WiFi 一直沒連上，3000ms 後函式照樣返回、程式照樣往下衝去 `upload_sensor_data()`，在沒有網路的狀態下上傳，資料全部失敗。正確做法是接住回傳值，用 `(uxBits & BIT_ALL) == BIT_ALL` 確認旗子真的到齊。選項 A 錯，timeout 本來就可以是任意 tick 數；選項 B 錯，用 OR 組合多個 bit 一起等正是 Event Group 的招牌功能；選項 C 錯，xClearOnExit 已設 pdTRUE，成功時會自動清旗，不需要手動清。"
+    },
+    {
+      "q": "系統啟動後 500ms 時只有 `BIT_WIFI` 被 set，`BIT_SENSOR` 一直沒有來。執行以下程式，1000ms 逾時醒來後 `uxBits` 是多少？",
+      "code": "uxBits = xEventGroupWaitBits(\n    xEvents,\n    BIT_WIFI | BIT_SENSOR,    /* 等 0x03      */\n    pdFALSE,\n    pdTRUE,                   /* AND：要全齊  */\n    pdMS_TO_TICKS(1000));",
+      "options": [
+        "0x01：逾時當下的 bits 快照",
+        "0x03：函式既然返回了，就代表 AND 條件已經成立",
+        "0x00：逾時一律回傳 0，已立的旗也一併歸零",
+        "pdFAIL：逾時和 Queue 一樣會回傳錯誤碼"
+      ],
+      "answer": 0,
+      "explain": "WaitBits 的回傳值定義是「**醒來當下** event group 的 bits 值」，不管是條件成立醒來還是逾時醒來都一樣。這裡 AND 條件（0x03）到 1000ms 都沒湊齊，Task 逾時醒來，當下只有 bit0 立著，所以回傳 **0x01**。呼叫端要用 `(uxBits & 0x03) == 0x03` 判斷：0x01 不等於 0x03，就知道是逾時、感測器沒好。選項 B 是最危險的誤解——函式返回不代表條件成立；選項 C 錯，逾時不會歸零，已立的旗照樣回報給你（這反而是有用資訊：能看出「誰到了、誰沒到」）；選項 D 錯，回傳型別是 `EventBits_t` 快照，不是 pdPASS / pdFAIL 這種狀態碼。",
+      "explainDiagram": "0ms     WaitBits(0x03, AND, 1000ms) → Blocked\n500ms   SetBits(BIT_WIFI) → bits = 0x01\n        AND 不滿足 → 繼續 Blocked\n1000ms  timeout！Blocked → Ready → Running\n        回傳 = 醒來當下的 bits = 0x01"
+    },
+    {
+      "q": "在按鈕的中斷服務常式（ISR）裡直接呼叫 `xEventGroupSetBits()` 會發生什麼事？",
+      "options": [
+        "完全正常，FreeRTOS 會自動偵測目前在 ISR 環境並切換行為",
+        "只是比 FromISR 版本效能差一點，功能上完全正確",
+        "可能觸發 configASSERT 或不定時當機",
+        "編譯階段就會直接報錯：ISR 環境不允許呼叫這個 API"
+      ],
+      "answer": 2,
+      "explain": "`xEventGroupSetBits()` 內部會操作等待 Task 的清單、可能引發排程動作，這些操作在 ISR 環境下不安全。在多數 port（例如 Cortex-M）中，非 FromISR 的 API 在 ISR 裡呼叫會被 `configASSERT()` 當場抓包停住，若專案沒開 assert，則會變成最難除錯的「不定時當機」。選項 A 錯，FreeRTOS 不會自動偵測，這正是它為每個 API 提供 FromISR 版本的原因。選項 B 錯，這不是效能問題而是正確性問題。選項 D 錯，C 編譯器不知道 `EXTI0_IRQHandler` 是 ISR，語法正確就編得過，錯誤要到執行期才爆——這也是它特別危險的地方。"
+    },
+    {
+      "q": "`xEventGroupSetBitsFromISR()` 有時會回傳 pdFAIL，原因是什麼？",
+      "options": [
+        "要設定的 event bit 已經是 1：重複設定同一個 bit 是不允許的",
+        "轉交 timer daemon task 的 command queue 滿了，訊息塞不進去",
+        "呼叫它的 ISR 硬體優先權太低，請求被系統直接拒絕",
+        "event group 的 24 個 bit 已經全部用完"
+      ],
+      "answer": 1,
+      "explain": "設定 event bits 可能一次喚醒**不確定數量**的等待 Task，這個工作量對講求「快進快出」的 ISR 來說太重，所以 FreeRTOS 讓 `xEventGroupSetBitsFromISR()` 透過 `xTimerPendFunctionCall()` 把工作推遲給 **timer daemon task（Tmr Svc）** 執行。這則「待辦訊息」要先塞進 timer command queue（長度由 `configTIMER_QUEUE_LENGTH` 決定，常見設 10），queue 滿了塞不進去就回傳 pdFAIL，**這次事件通知直接遺失**——所以回傳值必須檢查。選項 A 錯，對已是 1 的 bit 重複 set 完全合法、只是沒效果；選項 C 錯，沒有這種優先權審查機制（倒是要注意 ISR 優先權需在 `configMAX_SYSCALL_INTERRUPT_PRIORITY` 允許範圍內，但那是另一回事）；選項 D 錯，bit 用不用得完跟回傳值無關。使用它還需要 `configUSE_TIMERS = 1` 與 `INCLUDE_xTimerPendFunctionCall = 1`。"
+    },
+    {
+      "q": "想等「WiFi 連上」和「感測器就緒」兩件事，為什麼用兩個 Binary Semaphore 連續 take 兩次不是好方法？",
+      "options": [
+        "順序被寫死、OR 邏輯做不到、總 timeout 還得拆兩段自己算",
+        "Binary Semaphore 不能在 Task 裡呼叫 xSemaphoreTake",
+        "Binary Semaphore 的反應速度一定比 Event Group 慢 100 倍",
+        "兩個 Semaphore 一起用必定造成 deadlock，程式一定卡死"
+      ],
+      "answer": 0,
+      "explain": "三個具體痛點：(1) **卡順序**——`take(WiFi)` 再 `take(Sensor)` 的順序寫死在程式碼裡，就算感測器 300ms 就好了，也得先等 WiFi 那一段；(2) **OR 做不到**——take 一次只能等一個 semaphore，「按鈕 OR 警報任一個就醒」無法表達，除非每 10ms 醒來輪詢一次，白白燒 CPU；(3) **timeout 難算**——「總共最多等 3000ms」得把第一次 take 花掉的時間算出來、再把剩餘時間傳給第二次 take，又醜又容易錯。Event Group 用一次 `xEventGroupWaitBits()` 就同時解決三者。選項 B 錯，take 本來就是在 Task 裡用的；選項 C 的「100 倍」是瞎掰的數字；選項 D 錯，兩個 semaphore 不必然 deadlock（deadlock 需要循環等待等條件），「必定卡死」說得太滿。"
+    },
+    {
+      "q": "`BIT_OTA`（bit 5）被 `xEventGroupSetBits()` 立起來的瞬間，有 3 個 Task 都在 WaitBits 等這個 bit、且等待條件都因此成立，會發生什麼事？",
+      "options": [
+        "只有優先權最高的那個 Task 被喚醒，另外兩個繼續等",
+        "只有等最久的那個 Task 被喚醒，其餘照 FIFO 順序排隊",
+        "3 個 Task 全部被喚醒：SetBits 是廣播行為",
+        "由排程器隨機挑其中一個 Task 喚醒，以求公平"
+      ],
+      "answer": 2,
+      "explain": "這是 Event Group 和 Semaphore 最重要的行為差異之一：`xSemaphoreGive()` 一次只放行**一個** Task，但 `xEventGroupSetBits()` 會走訪整個等待清單，把**所有**條件因此成立的 Task 全部從 Blocked 變 Ready——是**廣播（broadcast）**。3 個 Task 都醒來後，誰先真正執行由優先權決定，但「被喚醒」這件事是全體的。細節補充：就算其中某個 Task 設了 `xClearOnExit = pdTRUE`，FreeRTOS 也是先判斷完所有等待者、再統一執行清除，不會發生「第一個醒的把旗清掉、害後面兩個醒不來」的慘劇。選項 A、B、D 描述的都是「單一喚醒」的變形，那是 Semaphore / Queue 的世界，不是 Event Group 的行為。這個廣播特性很適合「系統進入 OTA 模式，所有相關 Task 同時收到通知」的場景。"
+    },
+    {
+      "q": "已知 `BIT_WIFI = 0x01`（bit 0）、`BIT_BUTTON = 0x08`（bit 3）。若醒來當下 bits = 0x08，以下程式會印出什麼？",
+      "code": "uxBits = xEventGroupWaitBits(\n    xEvents,\n    BIT_WIFI | BIT_BUTTON,\n    pdTRUE,\n    pdFALSE,               /* OR */\n    portMAX_DELAY);\n\nif ((uxBits & BIT_WIFI) && (uxBits & BIT_BUTTON)) {\n    printf(\"A\\n\");\n} else if (uxBits & BIT_WIFI) {\n    printf(\"B\\n\");\n} else if (uxBits & BIT_BUTTON) {\n    printf(\"C\\n\");\n}",
+      "options": [
+        "A",
+        "C",
+        "B",
+        "什麼都不印"
+      ],
+      "answer": 1,
+      "explain": "逐條檢查：`0x08 & BIT_WIFI` = `0x08 & 0x01` = 0（假），所以第一個條件（需要兩者皆真）不成立、第二個 `uxBits & BIT_WIFI` 也不成立；`0x08 & BIT_BUTTON` = `0x08 & 0x08` = 0x08（非零為真）→ 印出 **C**。這段程式正是 OR 模式的標準套路：pdFALSE 讓「WiFi 或按鈕任一個」都能叫醒 Task，醒來後**必須**用 `&` 逐一檢查到底是誰來了，才能走對處理分支。選項 A 要 bits = 0x09（兩個同時立旗）才會發生；選項 C（印 B）要 bits 含 0x01 才對；選項 D 錯，因為 OR 醒來時 uxBits 至少含一個等待中的 bit，三個分支必中其一。"
+    },
+    {
+      "q": "面試官問：「什麼時候該用 Event Group，而不是 Queue 或 Semaphore？」下列哪個回答最好？",
+      "options": [
+        "Event Group 功能最強大，所有同步場景都應該優先使用它",
+        "需要傳送感測器讀值這類實際資料時，用 Event Group 最合適",
+        "只有 ISR 要通知 Task 時才能使用 Event Group",
+        "等多個事件的 AND / OR 組合、且不需要夾帶資料時，用 Event Group"
+      ],
+      "answer": 3,
+      "explain": "選對工具的關鍵是看兩個維度：**事件數量**（一個還是多個的組合？）和**要不要帶資料**。Event Group 的強項是用一次 `xEventGroupWaitBits()` 表達「bit0 AND bit1」或「bit3 OR bit5」這種多事件邏輯，還附帶廣播喚醒；但它的 bit 只有 0 / 1 兩種狀態，**帶不了資料**——感測器讀值 25.4 度 C 沒地方放，那是 Queue 的工作。選項 A 犯了「銀彈思維」：等一件事就用 Event Group 是殺雞用牛刀，Semaphore 或 Task Notification 更輕量；選項 B 恰好選在 Event Group 的弱項上；選項 C 錯，Event Group 在 Task 與 Task 之間同步非常常見（本章的 WiFi + Sensor 初始化範例就是），ISR 只是其中一種事件來源。面試時把「多事件組合、不帶資料」這 10 個字說出來，就是滿分答案的骨架。"
+    }
+  ]
+}

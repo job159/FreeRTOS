@@ -1,0 +1,529 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>FreeRTOS 深入淺出 — 從 Task 到事件驅動</title>
+<style>
+  :root {
+    --bg: #f4f6fa;
+    --panel: #ffffff;
+    --text: #1f2430;
+    --muted: #66707f;
+    --line: #e3e8ef;
+    --accent: #0b62d6;
+    --accent-soft: #e8f1fd;
+    --good: #158a41;
+    --good-soft: #e9f7ee;
+    --bad: #cf2f3f;
+    --bad-soft: #fdeef0;
+    --warn-soft: #fff6e8;
+    --warn-line: #e8a23d;
+    --tip-soft: #eef9f3;
+    --tip-line: #2fa06a;
+    --analogy-soft: #f3effd;
+    --analogy-line: #7a5cd6;
+    --code-bg: #101828;
+    --code-text: #e6edf7;
+    --code-comment: #7d8da6;
+    --code-keyword: #7aa2ff;
+    --code-string: #9ad4a2;
+    --code-number: #f2b56b;
+    --code-func: #6ad0e0;
+    --code-macro: #d8a7ff;
+    --shadow: 0 1px 3px rgba(16, 24, 40, .07), 0 1px 2px rgba(16, 24, 40, .05);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #12151b;
+      --panel: #1a1f28;
+      --text: #e7ebf2;
+      --muted: #98a2b3;
+      --line: #2a3140;
+      --accent: #5c9bef;
+      --accent-soft: #1c2a3f;
+      --good: #4ec27e;
+      --good-soft: #16281d;
+      --bad: #ef6b76;
+      --bad-soft: #33191d;
+      --warn-soft: #2d2415;
+      --warn-line: #d99a3d;
+      --tip-soft: #14261c;
+      --tip-line: #3da572;
+      --analogy-soft: #221d33;
+      --analogy-line: #9c82e8;
+      --code-bg: #0b1018;
+      --shadow: 0 1px 3px rgba(0, 0, 0, .4);
+    }
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Noto Sans TC", "Microsoft JhengHei", "PingFang TC", "Helvetica Neue", Arial, sans-serif;
+    line-height: 1.75;
+    font-size: 16px;
+  }
+  code, pre, .mono {
+    font-family: Consolas, "Cascadia Mono", "Courier New", "Microsoft JhengHei", monospace;
+  }
+
+  /* ---------- header ---------- */
+  .site-header {
+    background: linear-gradient(135deg, #0b3d91 0%, #0b62d6 55%, #2a8fe0 100%);
+    color: #fff;
+    padding: 34px 24px 30px;
+  }
+  .site-header .inner { max-width: 1180px; margin: 0 auto; }
+  .site-header h1 { margin: 0 0 6px; font-size: 1.7rem; letter-spacing: .5px; }
+  .site-header p { margin: 0; opacity: .92; font-size: .98rem; }
+  .total-score {
+    display: inline-flex; align-items: center; gap: 8px;
+    margin-top: 14px; padding: 6px 14px;
+    background: rgba(255, 255, 255, .16);
+    border: 1px solid rgba(255, 255, 255, .35);
+    border-radius: 999px; font-size: .9rem;
+  }
+  .total-score b { font-size: 1.05rem; }
+
+  /* ---------- layout ---------- */
+  .layout {
+    max-width: 1180px; margin: 0 auto;
+    display: flex; gap: 28px; padding: 26px 24px 80px;
+    align-items: flex-start;
+  }
+  nav.toc {
+    position: sticky; top: 16px;
+    width: 250px; flex-shrink: 0;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    box-shadow: var(--shadow);
+    padding: 14px 10px;
+    max-height: calc(100vh - 32px);
+    overflow-y: auto;
+  }
+  nav.toc .toc-title {
+    font-size: .8rem; color: var(--muted);
+    padding: 2px 10px 8px; letter-spacing: 1px;
+  }
+  nav.toc a {
+    display: flex; align-items: center; gap: 8px;
+    padding: 8px 10px; border-radius: 8px;
+    color: var(--text); text-decoration: none; font-size: .92rem;
+  }
+  nav.toc a:hover { background: var(--accent-soft); }
+  nav.toc a.active { background: var(--accent-soft); color: var(--accent); font-weight: 700; }
+  nav.toc .ch-num {
+    flex-shrink: 0; width: 22px; height: 22px; border-radius: 6px;
+    background: var(--accent-soft); color: var(--accent);
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: .78rem; font-weight: 700;
+  }
+  nav.toc a.active .ch-num { background: var(--accent); color: #fff; }
+  nav.toc .ch-label { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  nav.toc .chip {
+    flex-shrink: 0; font-size: .72rem; padding: 1px 7px;
+    border-radius: 999px; background: var(--line); color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  nav.toc .chip.done-all { background: var(--good-soft); color: var(--good); font-weight: 700; }
+  nav.toc .chip.done-some { background: var(--accent-soft); color: var(--accent); }
+
+  main { flex: 1; min-width: 0; }
+
+  /* ---------- chapter ---------- */
+  section.chapter {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    box-shadow: var(--shadow);
+    padding: 30px 34px 36px;
+    margin-bottom: 30px;
+    scroll-margin-top: 14px;
+  }
+  .ch-header { border-bottom: 2px solid var(--line); padding-bottom: 14px; margin-bottom: 20px; }
+  .ch-header .kicker { color: var(--accent); font-size: .82rem; font-weight: 700; letter-spacing: 2px; }
+  .ch-header h2 { margin: 4px 0 4px; font-size: 1.45rem; }
+  .ch-header .subtitle { color: var(--muted); font-size: .95rem; }
+  .chapter h3 {
+    margin: 30px 0 10px; font-size: 1.13rem;
+    padding-left: 10px; border-left: 4px solid var(--accent);
+  }
+  .chapter p { margin: 10px 0; }
+  .chapter p code, .callout code, li code, .q-text code, .explain-text code {
+    background: var(--accent-soft); color: var(--accent);
+    padding: 1px 6px; border-radius: 5px; font-size: .88em;
+  }
+  .chapter ul { margin: 8px 0; padding-left: 24px; }
+  .chapter li { margin: 4px 0; }
+
+  /* ---------- callouts ---------- */
+  .callout {
+    border-radius: 10px; padding: 12px 16px; margin: 14px 0;
+    border-left: 4px solid;
+  }
+  .callout .co-title { font-weight: 700; margin-bottom: 4px; }
+  .callout.analogy { background: var(--analogy-soft); border-color: var(--analogy-line); }
+  .callout.warn { background: var(--warn-soft); border-color: var(--warn-line); }
+  .callout.tip { background: var(--tip-soft); border-color: var(--tip-line); }
+  .callout.interview { background: var(--accent-soft); border-color: var(--accent); }
+  .callout.interview .co-q { font-weight: 700; margin-bottom: 6px; }
+
+  /* ---------- code block ---------- */
+  .codeblock { margin: 14px 0; border-radius: 10px; overflow: hidden; border: 1px solid var(--line); }
+  .codeblock .cb-title {
+    padding: 7px 14px; font-size: .86rem; font-weight: 700;
+    background: var(--panel); border-bottom: 1px solid var(--line);
+  }
+  .codeblock.good .cb-title { background: var(--good-soft); color: var(--good); }
+  .codeblock.bad .cb-title { background: var(--bad-soft); color: var(--bad); }
+  .codeblock.neutral .cb-title { background: var(--accent-soft); color: var(--accent); }
+  .codeblock pre {
+    margin: 0; padding: 14px 16px;
+    background: var(--code-bg); color: var(--code-text);
+    overflow-x: auto; font-size: .86rem; line-height: 1.6;
+  }
+  .tk-c { color: var(--code-comment); font-style: italic; }
+  .tk-k { color: var(--code-keyword); font-weight: 600; }
+  .tk-s { color: var(--code-string); }
+  .tk-n { color: var(--code-number); }
+  .tk-f { color: var(--code-func); }
+  .tk-m { color: var(--code-macro); }
+
+  /* ---------- diagram ---------- */
+  .diagram { margin: 14px 0; border-radius: 10px; border: 1px dashed var(--accent); overflow: hidden; }
+  .diagram .dg-title {
+    padding: 7px 14px; font-size: .86rem; font-weight: 700;
+    color: var(--accent); background: var(--accent-soft);
+  }
+  .diagram pre {
+    margin: 0; padding: 14px 16px; overflow-x: auto;
+    font-size: .85rem; line-height: 1.55; background: var(--panel);
+  }
+
+  /* ---------- timeline ---------- */
+  .timeline { margin: 14px 0; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  .timeline .tl-title {
+    padding: 7px 14px; font-size: .86rem; font-weight: 700;
+    background: var(--accent-soft); color: var(--accent);
+  }
+  .timeline .tl-row { display: flex; border-top: 1px solid var(--line); }
+  .timeline .tl-t {
+    flex-shrink: 0; width: 92px; padding: 8px 10px;
+    font-family: Consolas, monospace; font-size: .84rem; font-weight: 700;
+    color: var(--accent); text-align: right;
+    border-right: 2px solid var(--accent-soft);
+    font-variant-numeric: tabular-nums;
+  }
+  .timeline .tl-e { padding: 8px 14px; font-size: .92rem; }
+
+  /* ---------- compare table ---------- */
+  .compare-wrap { margin: 14px 0; overflow-x: auto; }
+  table.compare { border-collapse: collapse; width: 100%; font-size: .92rem; }
+  table.compare caption {
+    text-align: left; font-weight: 700; font-size: .9rem;
+    padding: 0 0 8px 2px; color: var(--accent);
+  }
+  table.compare th, table.compare td {
+    border: 1px solid var(--line); padding: 8px 12px; text-align: left;
+  }
+  table.compare th { background: var(--accent-soft); color: var(--accent); }
+  table.compare td:first-child { font-weight: 700; background: var(--bg); }
+
+  /* ---------- quiz ---------- */
+  .quiz {
+    margin-top: 34px; border-top: 3px dashed var(--line); padding-top: 22px;
+  }
+  .quiz-head { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 14px; }
+  .quiz-head h3 { margin: 0; border: none; padding: 0; font-size: 1.2rem; }
+  .quiz-score {
+    font-size: .88rem; padding: 4px 12px; border-radius: 999px;
+    background: var(--accent-soft); color: var(--accent); font-weight: 700;
+    font-variant-numeric: tabular-nums;
+  }
+  .quiz-reset {
+    margin-left: auto; border: 1px solid var(--line); background: var(--panel);
+    color: var(--muted); border-radius: 8px; padding: 5px 12px;
+    font-size: .84rem; cursor: pointer; font-family: inherit;
+  }
+  .quiz-reset:hover { border-color: var(--accent); color: var(--accent); }
+
+  .question {
+    border: 1px solid var(--line); border-radius: 12px;
+    padding: 18px 20px; margin-bottom: 16px; background: var(--panel);
+  }
+  .q-label { font-size: .8rem; font-weight: 700; color: var(--accent); margin-bottom: 4px; }
+  .q-text { font-weight: 700; margin-bottom: 12px; }
+  .options { display: grid; gap: 8px; }
+  .opt {
+    display: flex; align-items: flex-start; gap: 10px; width: 100%;
+    text-align: left; padding: 9px 12px;
+    border: 1.5px solid var(--line); border-radius: 9px;
+    background: var(--panel); color: var(--text);
+    font-size: .94rem; font-family: inherit; line-height: 1.6;
+    cursor: pointer; transition: border-color .12s, background .12s;
+  }
+  .opt:hover:not(:disabled) { border-color: var(--accent); background: var(--accent-soft); }
+  .opt:disabled { cursor: default; }
+  .opt .letter {
+    flex-shrink: 0; width: 24px; height: 24px; border-radius: 7px;
+    background: var(--bg); border: 1px solid var(--line);
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: .8rem; font-weight: 700; margin-top: 1px;
+  }
+  .opt.correct { border-color: var(--good); background: var(--good-soft); }
+  .opt.correct .letter { background: var(--good); border-color: var(--good); color: #fff; }
+  .opt.wrong { border-color: var(--bad); background: var(--bad-soft); }
+  .opt.wrong .letter { background: var(--bad); border-color: var(--bad); color: #fff; }
+  .opt.dim { opacity: .55; }
+
+  .explain { margin-top: 14px; border-radius: 10px; overflow: hidden; border: 1px solid var(--line); }
+  .explain .verdict { padding: 9px 14px; font-weight: 700; font-size: .95rem; }
+  .explain.right .verdict { background: var(--good-soft); color: var(--good); }
+  .explain.wrong .verdict { background: var(--bad-soft); color: var(--bad); }
+  .explain .explain-body { padding: 12px 16px; background: var(--bg); }
+  .explain .explain-body .eb-label { font-size: .8rem; font-weight: 700; color: var(--muted); letter-spacing: 1px; margin-bottom: 4px; }
+  .explain .explain-body .codeblock, .explain .explain-body .diagram { background: var(--panel); }
+  .hidden { display: none; }
+
+  footer.site-footer {
+    text-align: center; color: var(--muted); font-size: .84rem;
+    padding: 0 24px 40px;
+  }
+
+  /* ---------- responsive ---------- */
+  @media (max-width: 900px) {
+    .layout { flex-direction: column; align-items: stretch; padding: 18px 12px 60px; }
+    nav.toc { position: static; width: 100%; max-height: none; }
+    main { width: 100%; }
+    section.chapter { padding: 22px 18px 26px; }
+    .timeline .tl-t { width: 74px; }
+  }
+</style>
+</head>
+<body>
+
+<header class="site-header">
+  <div class="inner">
+    <h1>🔧 FreeRTOS 深入淺出</h1>
+    <p>從 Task 到事件驅動 — 類比驅動、實例優先的完整教材（含每章 10+ 題互動測驗）</p>
+    <div class="total-score">🏆 總成績：<b id="total-correct">0</b>&nbsp;/&nbsp;<span id="total-questions">0</span> 題　<span id="total-pct"></span></div>
+  </div>
+</header>
+
+<div class="layout">
+  <nav class="toc" id="toc">
+    <div class="toc-title">章節目錄</div>
+  </nav>
+  <main id="main"></main>
+</div>
+
+<footer class="site-footer">
+  FreeRTOS 教學講義 · 以 FreeRTOS V10+ 為準 · 答錯不用怕，看完詳解再想一次就是你的了 💪
+</footer>
+
+<script>
+const CHAPTERS = __CHAPTER_DATA__;
+
+/* ================= utilities ================= */
+function escapeHtml(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+/* markdown-lite: **bold** and `code` (escape first) */
+function md(s) {
+  let out = escapeHtml(s);
+  out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  out = out.replace(/`([^`]+)`/g, '<code>$1</code>');
+  return out;
+}
+/* C syntax highlighter: tokenize raw text, escape per-token */
+function highlightC(src) {
+  const re = /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|("(?:[^"\\\n]|\\.)*")|\b(pd[A-Z][A-Za-z_]*|port[A-Z][A-Za-z_]*|config[A-Z][A-Za-z_]*|tsk[A-Z][A-Za-z_]*|err[A-Z][A-Za-z_]*|e[A-Z][a-zA-Z]+|NULL|TRUE|FALSE)\b|\b([a-z]{1,2}[A-Z][A-Za-z]*(?=\s*\())|\b(if|else|while|for|return|switch|case|break|continue|default|do|goto|typedef|struct|enum|union|void|int|char|short|long|float|double|unsigned|signed|const|static|volatile|extern|sizeof|uint8_t|uint16_t|uint32_t|uint64_t|int8_t|int16_t|int32_t|int64_t|size_t|bool|BaseType_t|TickType_t|TaskHandle_t|QueueHandle_t|SemaphoreHandle_t|EventGroupHandle_t|EventBits_t|StackType_t|StaticTask_t|TaskState|WaitingType)\b|(\b0[xX][0-9A-Fa-f]+\b|\b\d+(?:\.\d+)?\b)/g;
+  let out = '', last = 0, m;
+  while ((m = re.exec(src)) !== null) {
+    out += escapeHtml(src.slice(last, m.index));
+    const [full, comment, str, macro, func, kw, num] = m;
+    if (comment) out += '<span class="tk-c">' + escapeHtml(comment) + '</span>';
+    else if (str) out += '<span class="tk-s">' + escapeHtml(str) + '</span>';
+    else if (macro) out += '<span class="tk-m">' + escapeHtml(macro) + '</span>';
+    else if (func) out += '<span class="tk-f">' + escapeHtml(func) + '</span>';
+    else if (kw) out += '<span class="tk-k">' + escapeHtml(kw) + '</span>';
+    else if (num) out += '<span class="tk-n">' + escapeHtml(num) + '</span>';
+    else out += escapeHtml(full);
+    last = re.lastIndex;
+  }
+  out += escapeHtml(src.slice(last));
+  return out;
+}
+
+/* ================= block renderers ================= */
+function renderCode(title, code, variant) {
+  return '<div class="codeblock ' + escapeHtml(variant || 'neutral') + '">' +
+    (title ? '<div class="cb-title">' + md(title) + '</div>' : '') +
+    '<pre><code>' + highlightC(code) + '</code></pre></div>';
+}
+function renderDiagram(title, text) {
+  return '<div class="diagram">' +
+    (title ? '<div class="dg-title">📐 ' + md(title) + '</div>' : '') +
+    '<pre>' + escapeHtml(text) + '</pre></div>';
+}
+function renderBlock(b) {
+  switch (b.type) {
+    case 'h3': return '<h3>' + md(b.text) + '</h3>';
+    case 'p': return '<p>' + md(b.text) + '</p>';
+    case 'list':
+      return '<ul>' + b.items.map(i => '<li>' + md(i) + '</li>').join('') + '</ul>';
+    case 'analogy':
+      return '<div class="callout analogy"><div class="co-title">' + md(b.title) + '</div><div>' + md(b.text) + '</div></div>';
+    case 'warn':
+      return '<div class="callout warn"><div class="co-title">' + md(b.title) + '</div><div>' + md(b.text) + '</div></div>';
+    case 'tip':
+      return '<div class="callout tip"><div class="co-title">' + md(b.title) + '</div><div>' + md(b.text) + '</div></div>';
+    case 'interview':
+      return '<div class="callout interview"><div class="co-title">🎤 面試 30 秒回答</div>' +
+        '<div class="co-q">Q：' + md(b.q) + '</div><div>A：' + md(b.a) + '</div></div>';
+    case 'code': return renderCode(b.title, b.code, b.variant);
+    case 'diagram': return renderDiagram(b.title, b.text);
+    case 'timeline':
+      return '<div class="timeline">' +
+        (b.title ? '<div class="tl-title">⏱ ' + md(b.title) + '</div>' : '') +
+        b.rows.map(r => '<div class="tl-row"><div class="tl-t">' + escapeHtml(r.t) + '</div><div class="tl-e">' + md(r.event) + '</div></div>').join('') +
+        '</div>';
+    case 'compare':
+      return '<div class="compare-wrap"><table class="compare">' +
+        (b.title ? '<caption>📊 ' + md(b.title) + '</caption>' : '') +
+        '<thead><tr>' + b.headers.map(h => '<th>' + md(h) + '</th>').join('') + '</tr></thead>' +
+        '<tbody>' + b.rows.map(row => '<tr>' + row.map(c => '<td>' + md(c) + '</td>').join('') + '</tr>').join('') + '</tbody>' +
+        '</table></div>';
+    default: return '';
+  }
+}
+
+/* ================= quiz state ================= */
+const state = {}; // chId -> {answered, correct, total}
+function updateScores(ch) {
+  const s = state[ch.id];
+  document.getElementById('score-' + ch.id).textContent =
+    '答對 ' + s.correct + ' / 已答 ' + s.answered + ' / 共 ' + s.total + ' 題';
+  const chip = document.getElementById('chip-' + ch.id);
+  chip.textContent = s.correct + '/' + s.total;
+  chip.className = 'chip ' + (s.answered === s.total && s.correct === s.total ? 'done-all' : (s.answered > 0 ? 'done-some' : ''));
+  let tc = 0, tq = 0;
+  CHAPTERS.forEach(c => { tc += state[c.id].correct; tq += state[c.id].total; });
+  document.getElementById('total-correct').textContent = tc;
+  document.getElementById('total-questions').textContent = tq;
+  const answeredAll = CHAPTERS.every(c => state[c.id].answered === state[c.id].total);
+  document.getElementById('total-pct').textContent =
+    answeredAll ? '（' + Math.round(tc / tq * 100) + ' 分，滿分 100）' : '';
+}
+
+function renderQuestion(ch, q, idx) {
+  const card = document.createElement('div');
+  card.className = 'question';
+  let inner = '<div class="q-label">第 ' + (idx + 1) + ' 題</div>' +
+    '<div class="q-text">' + md(q.q) + '</div>';
+  if (q.code) inner += renderCode(null, q.code, 'neutral');
+  inner += '<div class="options"></div>';
+
+  let expl = '<div class="explain hidden"><div class="verdict"></div><div class="explain-body">' +
+    '<div class="eb-label">詳解</div><div class="explain-text">' + md(q.explain) + '</div>';
+  if (q.explainCode) expl += renderCode(null, q.explainCode, 'neutral');
+  if (q.explainDiagram) expl += renderDiagram(null, q.explainDiagram);
+  expl += '</div></div>';
+  inner += expl;
+  card.innerHTML = inner;
+
+  const optWrap = card.querySelector('.options');
+  const letters = ['A', 'B', 'C', 'D'];
+  q.options.forEach((opt, oi) => {
+    const btn = document.createElement('button');
+    btn.className = 'opt';
+    btn.innerHTML = '<span class="letter">' + letters[oi] + '</span><span>' + md(opt) + '</span>';
+    btn.addEventListener('click', () => {
+      const s = state[ch.id];
+      s.answered++;
+      const right = oi === q.answer;
+      if (right) s.correct++;
+      const btns = optWrap.querySelectorAll('.opt');
+      btns.forEach((b, bi) => {
+        b.disabled = true;
+        if (bi === q.answer) b.classList.add('correct');
+        else if (bi === oi) b.classList.add('wrong');
+        else b.classList.add('dim');
+      });
+      const ex = card.querySelector('.explain');
+      ex.classList.remove('hidden');
+      ex.classList.add(right ? 'right' : 'wrong');
+      ex.querySelector('.verdict').textContent = right
+        ? '✅ 答對了！'
+        : '❌ 答錯了，正確答案是 ' + letters[q.answer] + '。看完詳解再想一次：';
+      updateScores(ch);
+    });
+    optWrap.appendChild(btn);
+  });
+  return card;
+}
+
+function renderChapter(ch) {
+  const sec = document.createElement('section');
+  sec.className = 'chapter';
+  sec.id = 'ch-' + ch.id;
+  let html = '<div class="ch-header"><div class="kicker">CHAPTER ' + ch.num + '</div>' +
+    '<h2>' + md(ch.title) + '</h2>' +
+    '<div class="subtitle">' + md(ch.subtitle || '') + '</div></div>';
+  html += ch.blocks.map(renderBlock).join('');
+  html += '<div class="quiz"><div class="quiz-head"><h3>📝 第 ' + ch.num + ' 章隨堂測驗</h3>' +
+    '<span class="quiz-score" id="score-' + ch.id + '"></span>' +
+    '<button class="quiz-reset" id="reset-' + ch.id + '">↻ 重新作答</button></div>' +
+    '<div class="q-list" id="qlist-' + ch.id + '"></div></div>';
+  sec.innerHTML = html;
+  return sec;
+}
+
+function mountQuiz(ch) {
+  state[ch.id] = { answered: 0, correct: 0, total: ch.questions.length };
+  const list = document.getElementById('qlist-' + ch.id);
+  list.innerHTML = '';
+  ch.questions.forEach((q, i) => list.appendChild(renderQuestion(ch, q, i)));
+  updateScores(ch);
+}
+
+/* ================= boot ================= */
+const main = document.getElementById('main');
+const toc = document.getElementById('toc');
+CHAPTERS.forEach(ch => {
+  main.appendChild(renderChapter(ch));
+  const a = document.createElement('a');
+  a.href = '#ch-' + ch.id;
+  a.id = 'nav-' + ch.id;
+  a.innerHTML = '<span class="ch-num">' + ch.num + '</span><span class="ch-label">' +
+    escapeHtml(ch.title.replace(/^[^：]*：/, '') || ch.title) + '</span>' +
+    '<span class="chip" id="chip-' + ch.id + '"></span>';
+  toc.appendChild(a);
+});
+CHAPTERS.forEach(ch => {
+  state[ch.id] = { answered: 0, correct: 0, total: ch.questions.length };
+});
+CHAPTERS.forEach(ch => {
+  mountQuiz(ch);
+  document.getElementById('reset-' + ch.id).addEventListener('click', () => mountQuiz(ch));
+});
+
+/* scroll spy */
+const observer = new IntersectionObserver(entries => {
+  entries.forEach(e => {
+    if (e.isIntersecting) {
+      document.querySelectorAll('nav.toc a').forEach(x => x.classList.remove('active'));
+      const nav = document.getElementById('nav-' + e.target.id.slice(3));
+      if (nav) nav.classList.add('active');
+    }
+  });
+}, { rootMargin: '-20% 0px -70% 0px' });
+document.querySelectorAll('section.chapter').forEach(s => observer.observe(s));
+</script>
+</body>
+</html>

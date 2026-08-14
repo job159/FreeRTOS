@@ -1,0 +1,310 @@
+{
+  "id": "notify",
+  "num": 7,
+  "title": "Task Notification 篇：最輕量的通知",
+  "subtitle": "不用建立任何物件、不佔 Heap，直接寫進 TCB 的一對一通知——比 Binary Semaphore 快約 45%",
+  "blocks": [
+    {
+      "type": "h3",
+      "text": "7-1 為什麼還需要另一種通知方式？"
+    },
+    {
+      "type": "p",
+      "text": "前幾章的 Queue、Semaphore、Event Group 有一個共同點：**都要先 create 一個「中介物件」**。以 Binary Semaphore 為例，`xSemaphoreCreateBinary()` 會在 Heap 上配置約 **80 bytes** 的結構，之後每次 give/take 都要繞過這個物件走一圈：檢查物件狀態、操作物件裡的等待清單、再去改 Task 狀態。如果你要做的事只是「叫醒某一個特定的 Task」，這一圈其實是多餘的。"
+    },
+    {
+      "type": "p",
+      "text": "**Task Notification（直達通知）**就是為此而生：每個 Task 出生時，TCB 裡就自帶一個 **32 位元通知值 `ulNotifiedValue`（4 bytes）**和一個**通知狀態 `ucNotifyState`（1 byte）**。發通知時直接寫進對方 TCB、直接把對方從 Blocked 解除，完全不經過任何中介物件——**不用 create、Heap 花費 0 bytes**。官方實測：用 Notification 解除 Task 阻塞，比用 Binary Semaphore **快約 45%**，RAM 也更省。"
+    },
+    {
+      "type": "analogy",
+      "title": "🍳 類比：郵局信箱 vs 直接拍肩膀",
+      "text": "Queue 像「郵局信箱」：先去郵局租一個信箱（xQueueCreate，付 Heap 租金），誰都可以投信進去，誰都可以來領信，郵局還幫你把信排好隊。Task Notification 則是「直接走過去拍那個人的肩膀」：不用租信箱、不用排隊、零成本、速度最快——但你必須知道要拍「哪一個人」（要有他的 TaskHandle_t），而且一次只能拍一個人，手上也只能順便塞給他一張 32 位元的小紙條，塞第二張時第一張可能就被蓋掉了。"
+    },
+    {
+      "type": "diagram",
+      "title": "通知值就住在 TCB 裡（不佔額外 Heap）",
+      "text": "高位址 0x20020000（RAM 頂端）\n┌──────────────────────────────┐\n│   其他 Task 的 TCB / Stack   │\n├──────────────────────────────┤ ← 0x20001000\n│ vUartTask 的 TCB             │\n│  pxTopOfStack    (4 bytes)   │\n│  優先權 / 名稱 / 清單項目…   │\n│  ulNotifiedValue (4 bytes)   │ ← 通知值，例：3\n│  ucNotifyState   (1 byte)    │ ← 0無/1等待中/2已收到\n├──────────────────────────────┤\n│ vUartTask 的 Stack (512 B)   │\n└──────────────────────────────┘\n低位址 0x20000000（RAM 底端）\n※ 通知值是 TCB 內建欄位，不用 create、\n  不佔額外 Heap（Binary Semaphore 要約 80 bytes）"
+    },
+    {
+      "type": "h3",
+      "text": "7-2 最常見用法：當「輕量 Binary Semaphore」"
+    },
+    {
+      "type": "p",
+      "text": "最簡單的一對 API：發送方呼叫 `xTaskNotifyGive(handle)`（把對方通知值 **+1** 並叫醒它），接收方呼叫 `ulTaskNotifyTake(pdTRUE, portMAX_DELAY)`（沒通知就 Blocked，收到就醒來）。注意接收方**不需要**傳 handle——因為它取的是「自己 TCB 裡」的通知值。"
+    },
+    {
+      "type": "code",
+      "variant": "good",
+      "title": "✅ 正確：按鍵通知 Worker（輕量 Binary Semaphore）",
+      "code": "#include \"FreeRTOS.h\"\n#include \"task.h\"\n\nTaskHandle_t xWorkerHandle = NULL;   /* 全域保存 handle */\n\n/* 發送方：按鍵掃描 Task */\nvoid vButtonTask(void *pvParameters)\n{\n    for (;;) {\n        if (ButtonPressed()) {\n            /* 拍 Worker 的肩膀：對方通知值 +1 並喚醒 */\n            xTaskNotifyGive(xWorkerHandle);\n        }\n        vTaskDelay(pdMS_TO_TICKS(20));   /* 每 20ms 掃一次 */\n    }\n}\n\n/* 接收方：真正做事的 Task */\nvoid vWorkerTask(void *pvParameters)\n{\n    for (;;) {\n        /* pdTRUE：醒來後通知值直接歸零（Binary 用法） */\n        /* 沒通知就進 Blocked，不吃任何 CPU */\n        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);\n        DoWork();                        /* 收到通知才做事 */\n    }\n}\n\nint main(void)\n{\n    /* 最後一個參數把 handle 存起來，發送方才拍得到肩膀 */\n    xTaskCreate(vWorkerTask, \"Worker\", 128, NULL, 2,\n                &xWorkerHandle);\n    xTaskCreate(vButtonTask, \"Button\", 128, NULL, 1, NULL);\n    vTaskStartScheduler();\n    for (;;);\n}"
+    },
+    {
+      "type": "p",
+      "text": "`ulTaskNotifyTake()` 的第一個參數是關鍵開關：**`pdTRUE` = 醒來後通知值歸零**（不管累積了幾次，都當成 1 次事件，這是 Binary Semaphore 用法）；**`pdFALSE` = 醒來後通知值只減 1**（累積幾次就能不阻塞地連跑幾次，這是 Counting Semaphore 用法）。另外它的**回傳值是「歸零／減 1 之前」的通知值**：若 ISR 連續 give 了 3 次，兩種模式的回傳值都是 3，差別在醒來後通知值一個變 0、一個變 2。"
+    },
+    {
+      "type": "compare",
+      "title": "pdTRUE vs pdFALSE：一個參數、兩種語意",
+      "headers": ["情境", "pdTRUE（Binary 用法）", "pdFALSE（Counting 用法）"],
+      "rows": [
+        ["醒來後通知值", "直接歸零", "只減 1"],
+        ["ISR 連續 give 3 次", "只當成 1 次事件（弄丟 2 次）", "記得 3 次，接下來不阻塞連跑 3 次"],
+        ["回傳值（累積 3 時）", "3（但值已被清成 0）", "3（值減成 2）"],
+        ["適合場景", "只在乎「有沒有發生」，如按鍵喚醒", "每次事件都不能漏，如計數封包"]
+      ]
+    },
+    {
+      "type": "warn",
+      "title": "⚠️ 常見陷阱：pdTRUE 會把「次數」吃掉",
+      "text": "假設 UART 中斷在 Task 忙碌時連來 5 個 byte，每次 ISR 都 give 一次，通知值累積到 5。若接收方用 `ulTaskNotifyTake(pdTRUE, ...)`，醒來那一刻通知值被直接清成 0——它只會處理 1 輪，剩下 4 次事件的「計數」永遠消失了。事件次數有意義時（每個 byte 都要處理），一定要用 `pdFALSE` 讓通知值當計數器，一次減 1 慢慢消化。"
+    },
+    {
+      "type": "h3",
+      "text": "7-3 ISR 版本：UART 中斷叫醒處理 Task"
+    },
+    {
+      "type": "p",
+      "text": "Notification 最經典的舞台就是「**ISR 快閃、Task 慢工**」的分工：中斷裡只做最少的事（讀資料、發通知），花時間的解析工作全交給 Task。ISR 裡必須用 `vTaskNotifyGiveFromISR()`，並在結尾呼叫 `portYIELD_FROM_ISR()`，被喚醒的高優先權 Task 才能**在中斷結束的瞬間**接手 CPU，而不是等到下一次 tick。"
+    },
+    {
+      "type": "code",
+      "variant": "good",
+      "title": "✅ 正確：UART 接收中斷 + FromISR 版通知",
+      "code": "TaskHandle_t xUartTaskHandle = NULL;\nvolatile uint8_t ucRxByte;\n\n/* UART 接收中斷（ISR）：只做 5 微秒等級的事 */\nvoid USART1_IRQHandler(void)\n{\n    BaseType_t xHigherPriorityTaskWoken = pdFALSE;\n\n    ucRxByte = USART1->DR;   /* 讀走資料、順便清中斷旗標 */\n\n    /* ISR 專用版本：vUartTask 通知值 +1，Blocked→Ready */\n    vTaskNotifyGiveFromISR(xUartTaskHandle,\n                           &xHigherPriorityTaskWoken);\n\n    /* 若被喚醒的 Task 優先權較高，離開 ISR 立刻切給它 */\n    portYIELD_FROM_ISR(xHigherPriorityTaskWoken);\n}\n\n/* 處理 Task：慢工出細活 */\nvoid vUartTask(void *pvParameters)\n{\n    uint32_t ulCount;\n    for (;;) {\n        /* pdFALSE：醒來減 1（Counting 用法）      */\n        /* 中斷連來 3 次，這裡就不阻塞地跑 3 次 */\n        ulCount = ulTaskNotifyTake(pdFALSE, portMAX_DELAY);\n        ProcessByte(ucRxByte);   /* 花 50 微秒也沒關係 */\n    }\n}"
+    },
+    {
+      "type": "code",
+      "variant": "bad",
+      "title": "❌ 錯誤：在 ISR 裡用一般版 API、又忘了 YIELD",
+      "code": "void USART1_IRQHandler(void)\n{\n    ucRxByte = USART1->DR;\n\n    /* 錯誤 1：ISR 裡呼叫一般版 xTaskNotifyGive()！   */\n    /* 一般版不是中斷安全的，可能在中斷裡觸發不被  */\n    /* 允許的操作，輕則資料錯亂、重則 assert/HardFault */\n    xTaskNotifyGive(xUartTaskHandle);\n\n    /* 錯誤 2：沒有 portYIELD_FROM_ISR()。            */\n    /* 就算通知成功，高優先權的 vUartTask 也要等到  */\n    /* 下一次 tick 中斷（最久 1ms @1000Hz）才會被排入，*/\n    /* 即時性直接掉一個數量級                         */\n}"
+    },
+    {
+      "type": "timeline",
+      "title": "UART 中斷 → 通知 → 切換的完整時間線",
+      "rows": [
+        { "t": "0ms", "event": "vUartTask 呼叫 ulTaskNotifyTake(pdFALSE, portMAX_DELAY)，通知值 = 0 → 進入 Blocked，CPU 讓給別人" },
+        { "t": "12.000ms", "event": "UART 硬體收到 1 byte，觸發 USART1_IRQHandler，ISR 開始執行（打斷正在跑的低優先權 Task）" },
+        { "t": "12.002ms", "event": "ISR 呼叫 vTaskNotifyGiveFromISR()：通知值 0 → 1，vUartTask 由 Blocked → Ready，xHigherPriorityTaskWoken 被設成 pdTRUE" },
+        { "t": "12.003ms", "event": "ISR 結尾 portYIELD_FROM_ISR(pdTRUE)：離開中斷的瞬間直接 context switch，不等 tick" },
+        { "t": "12.005ms", "event": "vUartTask 由 Ready → Running：ulTaskNotifyTake 回傳 1、通知值減回 0，開始 ProcessByte()" },
+        { "t": "12.055ms", "event": "處理完畢，再次呼叫 ulTaskNotifyTake → 通知值 = 0 → 回到 Blocked，等下一個 byte" }
+      ]
+    },
+    {
+      "type": "h3",
+      "text": "7-4 進階：xTaskNotify() 的 eAction 五種姿勢"
+    },
+    {
+      "type": "p",
+      "text": "`xTaskNotifyGive()` 其實只是巨集，等於 `xTaskNotify(handle, 0, eIncrement)`。完整版 `xTaskNotify(handle, value, eAction)` 可以指定**要怎麼修改對方的 32 位元通知值**，搭配接收端的 `xTaskNotifyWait(進入時清哪些位元, 離開時清哪些位元, &讀出的值, 等待時間)`，一個通知值就能模仿三種物件：Event Group、長度 1 的 Queue、Counting Semaphore。"
+    },
+    {
+      "type": "code",
+      "variant": "neutral",
+      "title": "eSetBits：當「輕量 Event Group」用",
+      "code": "#define EVT_WIFI_OK   (1UL << 0)   /* 0x01 */\n#define EVT_SENSOR_OK (1UL << 1)   /* 0x02 */\n\n/* 發送方 A（WiFi Task）：把 bit0 OR 進通知值 */\nxTaskNotify(xMainHandle, EVT_WIFI_OK,   eSetBits);\n\n/* 發送方 B（Sensor Task）：把 bit1 OR 進通知值 */\nxTaskNotify(xMainHandle, EVT_SENSOR_OK, eSetBits);\n\n/* 接收方：一次讀出所有事件位元 */\nvoid vMainTask(void *pvParameters)\n{\n    uint32_t ulEvents;\n    for (;;) {\n        xTaskNotifyWait(0x00000000,   /* 進來時不清位元   */\n                        0xFFFFFFFF,   /* 離開時全部清零   */\n                        &ulEvents,    /* 讀出累積的通知值 */\n                        portMAX_DELAY);\n        if (ulEvents & EVT_WIFI_OK)   { HandleWifi();   }\n        if (ulEvents & EVT_SENSOR_OK) { HandleSensor(); }\n    }\n}"
+    },
+    {
+      "type": "code",
+      "variant": "neutral",
+      "title": "eSetValueWithOverwrite：當「長度 1 的 Queue」用",
+      "code": "/* 只在乎「最新值」的場景：溫度顯示、搖桿座標…… */\n/* 直接覆寫對方通知值，行為等同 xQueueOverwrite() */\nxTaskNotify(xDispHandle, ulLatestTemp,\n            eSetValueWithOverwrite);\n\n/* 謹慎版：eSetValueWithoutOverwrite               */\n/* 對方還有一筆沒讀走 → 不覆寫，回傳 pdFAIL      */\nif (xTaskNotify(xDispHandle, ulTemp,\n                eSetValueWithoutOverwrite) == pdFAIL) {\n    /* 上一筆還沒被消化，這一筆送不進去 */\n    /* （傳統 API 唯一能「知道對方滿了」的方式） */\n}\n\n/* 接收方 */\nuint32_t ulTemp;\nxTaskNotifyWait(0, 0xFFFFFFFF, &ulTemp, portMAX_DELAY);\nUpdateDisplay(ulTemp);   /* 例：ulTemp = 27 (度C) */"
+    },
+    {
+      "type": "compare",
+      "title": "eAction 五種模式速查表",
+      "headers": ["eAction", "對通知值做什麼", "模仿哪個物件"],
+      "rows": [
+        ["eIncrement", "通知值 +1", "Counting Semaphore（xTaskNotifyGive 的本體）"],
+        ["eSetBits", "通知值 |= 傳入值（OR 累積）", "輕量 Event Group"],
+        ["eSetValueWithOverwrite", "通知值 = 傳入值（硬蓋掉）", "長度 1 的 Queue（xQueueOverwrite）"],
+        ["eSetValueWithoutOverwrite", "沒未讀通知才寫入，否則回 pdFAIL", "長度 1 的 Queue（xQueueSend，滿了會失敗）"],
+        ["eNoAction", "只標記「有通知」，值不動", "Binary Semaphore"]
+      ]
+    },
+    {
+      "type": "h3",
+      "text": "7-5 限制：拍肩膀不是萬能"
+    },
+    {
+      "type": "list",
+      "items": [
+        "只能通知「一個指定的 Task」：發送方手上必須有對方的 TaskHandle_t，沒 handle 就拍不到肩膀。",
+        "不能多個 Task 等同一個通知：通知值長在「某一個 Task」的 TCB 裡，3 個 Worker 想搶同一個事件請改用 Queue 或 Semaphore。",
+        "一次只能帶 1 個 32 位元值（4 bytes）：不能像 Queue 一樣排隊 10 筆各 64 bytes 的資料；要傳大資料只能傳指標（小心生命週期）。",
+        "無法反向查詢：傳統 API 的發送方無法知道對方「消化了沒」——用 eSetValueWithOverwrite 時，第二筆會直接把第一筆蓋掉、不會有任何錯誤訊息（只有 eSetValueWithoutOverwrite 會用 pdFAIL 告訴你）。",
+        "ISR 裡只能「發」不能「等」：vTaskNotifyGiveFromISR 可以用，但 ISR 沒有 TCB，永遠不能呼叫 ulTaskNotifyTake / xTaskNotifyWait。"
+      ]
+    },
+    {
+      "type": "warn",
+      "title": "⚠️ 常見陷阱：Overwrite 模式會無聲吞掉資料",
+      "text": "用 eSetValueWithOverwrite 連續發 2 筆：先發 100、再發 200，而接收方還沒醒來——通知值直接從 100 被蓋成 200，第一筆資料無聲消失，API 還是回傳 pdPASS，你完全不會察覺。如果每一筆資料都不能丟（例如量測記錄），這裡就是 Notification 的極限：請乖乖用 Queue，讓 10 筆資料好好排隊。"
+    },
+    {
+      "type": "compare",
+      "title": "四大通訊工具總比較：該用哪一個？",
+      "headers": ["比較項目", "Notification", "Queue", "Semaphore", "Event Group"],
+      "rows": [
+        ["要先 create 物件？", "不用（TCB 內建）", "要（xQueueCreate）", "要", "要"],
+        ["Heap 額外花費", "0 bytes", "約 80 bytes + 項目儲存區", "約 80 bytes", "約 40 bytes"],
+        ["解除阻塞速度", "最快（快約 45%）", "較慢", "較慢", "較慢"],
+        ["一對一 / 多對多", "只能一對一（指定 handle）", "多對多", "多對多", "一對多（廣播）可"],
+        ["能傳資料？", "只有 1 個 32 位元值", "可排隊多筆完整資料", "不能", "只有事件位元"],
+        ["ISR 能發送？", "可（FromISR 版）", "可（FromISR 版）", "可（FromISR 版）", "可，但要繞經 Timer Daemon 轉手"]
+      ]
+    },
+    {
+      "type": "tip",
+      "title": "💡 記住：選擇口訣",
+      "text": "「一對一、只報信、要快省」→ Task Notification；「要排隊、傳整包資料」→ Queue；「多人搶資源、保護共享區」→ Semaphore / Mutex；「等多個條件同時成立、要廣播」→ Event Group。實務上先問自己一句：接收的人是不是永遠只有那一個 Task？是——先考慮 Notification，省下 80 bytes 又快 45%。"
+    },
+    {
+      "type": "interview",
+      "q": "什麼是 FreeRTOS 的 Task Notification？它跟 Queue、Semaphore 差在哪？什麼情況不能用它？",
+      "a": "Task Notification 是 FreeRTOS 內建在每個 Task TCB 裡的直達通知機制：每個 Task 自帶一個 32 位元通知值和通知狀態，所以不用另外 create 物件、不佔額外 Heap，官方實測解除阻塞比 Binary Semaphore 快約 45%。它可以透過 xTaskNotifyGive 加 ulTaskNotifyTake 當輕量的 Binary 或 Counting Semaphore 用，也能用 xTaskNotify 的 eSetBits 當輕量 Event Group、eSetValueWithOverwrite 當長度 1 的 Queue，在 ISR 裡則用 vTaskNotifyGiveFromISR 搭配 portYIELD_FROM_ISR。但它有三個硬限制：只能通知一個指定 handle 的 Task、一次只能帶一個 32 位元值沒辦法排隊多筆資料、也不能讓多個 Task 等同一個通知——需要多對多、廣播或緩衝多筆資料時，還是得用 Queue 或 Event Group。"
+    }
+  ],
+  "questions": [
+    {
+      "q": "Task Notification 的「通知值」存放在哪裡？",
+      "options": [
+        "FreeRTOS Heap 上動態配置的 Queue 結構裡",
+        "使用者在程式裡自己宣告的全域變數區",
+        "NVIC 中斷控制器裡專門的暫存器",
+        "每個 Task 的 TCB 裡"
+      ],
+      "answer": 3,
+      "explain": "每個 Task 建立時，TCB 裡就內建一個 32 位元的 `ulNotifiedValue`（4 bytes）和 1 byte 的 `ucNotifyState`，這就是 Notification 完全不用 `create`、Heap 花費 0 bytes 的原因。選項 A 是 Queue／Semaphore 的做法——那些中介物件要在 Heap 上配置約 80 bytes，Notification 正是為了省掉這一步。選項 B 錯在通知值由核心管理、不是使用者宣告的變數；選項 C 錯在 NVIC 只管中斷的開關與優先權，跟通知值毫無關係。",
+      "explainDiagram": "TCB @ 0x20001000\n┌──────────────────────────┐\n│ pxTopOfStack             │\n│ 優先權 / 名稱 …          │\n│ ulNotifiedValue (4bytes) │ ← 通知值住這裡\n│ ucNotifyState  (1 byte)  │\n└──────────────────────────┘"
+    },
+    {
+      "q": "為什麼用 Task Notification 解除 Task 阻塞，比用 Binary Semaphore 快約 45%？",
+      "options": [
+        "因為 Notification 的程式碼全部用組合語言寫成，執行效率最高",
+        "因為不經過中介物件，直接寫對方 TCB 並解除阻塞",
+        "因為 Notification 完全跳過 Scheduler，自己切換 Task",
+        "因為 Notification 的程式碼放在 Flash 裡執行比較快"
+      ],
+      "answer": 1,
+      "explain": "Semaphore 的 give/take 要先操作 Heap 上那個約 80 bytes 的中介物件：檢查計數、走訪物件內的等待清單，最後才去改 Task 狀態；Notification 省掉整個中介層，直接把通知寫進目標 Task 的 TCB 並將它移出 Blocked 清單，路徑短了一大截，官方實測快約 **45%**。選項 A 錯：它和其他 API 一樣是 C 寫的，只有 context switch 底層用組語。選項 C 錯：解除阻塞後仍由 Scheduler 依優先權決定誰執行，沒有任何 API 能「跳過」Scheduler。選項 D 錯：兩者的程式碼都在 Flash 執行，位置不是速度差異的原因。"
+    },
+    {
+      "q": "看以下程式碼：vWorkerTask 正在忙別的事時，ISR 連續發了 3 次通知。之後 vWorkerTask 回到迴圈，總共會執行幾次 DoWork()？",
+      "code": "void vWorkerTask(void *pv)\n{\n    for (;;) {\n        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);\n        DoWork();\n    }\n}\n/* ISR 在 Task 忙碌期間執行了 3 次：      */\n/* vTaskNotifyGiveFromISR(xH, &xWoken);  */\n/* → 通知值累積成 3                      */",
+      "options": [
+        "3 次：通知值是 3，所以會跑 3 輪",
+        "無限次：pdTRUE 代表通知值永遠不會被清除，迴圈跑不停",
+        "1 次：3 次事件被合併成 1 次",
+        "0 次：通知值不是 1 就不會醒來"
+      ],
+      "answer": 2,
+      "explain": "第一個參數 `pdTRUE` 的意思是「醒來時把通知值**直接清成 0**」：通知值 3 → 醒來 → 清 0 → 執行 1 次 `DoWork()` → 下一輪 take 時值已是 0 → 重新 Blocked，所以 3 次事件只換來 1 次處理，弄丟了 2 次。值得一提的是，這次 take 的**回傳值是 3**（回傳的是清零「之前」的值），但很多人沒接回傳值，計數就真的消失了。選項 A 描述的是 `pdFALSE`（每次只減 1）的行為；選項 B 錯在 pdTRUE 恰恰就是「會」清除；選項 D 錯在只要通知值大於 0 就會立刻返回、不會 Blocked。"
+    },
+    {
+      "q": "同樣的情境（ISR 累積了 3 次通知），把參數改成 ulTaskNotifyTake(pdFALSE, portMAX_DELAY)，vWorkerTask 會怎麼執行？",
+      "code": "for (;;) {\n    /* 通知值目前 = 3 */\n    ulTaskNotifyTake(pdFALSE, portMAX_DELAY);\n    DoWork();\n}",
+      "options": [
+        "連續執行 3 次 DoWork()，第 4 次 take 才 Blocked",
+        "只執行 1 次，pdFALSE 會把剩下 2 次通知直接丟棄",
+        "執行 1 次後通知值歸零，其他 Task 接手剩下 2 次",
+        "會因為通知值大於 1 而觸發 configASSERT"
+      ],
+      "answer": 0,
+      "explain": "`pdFALSE` 是 Counting 用法：每次 take 成功只把通知值**減 1**，所以 3 → 2 → 1 → 0，迴圈連跑 3 輪都不會阻塞，第 4 次 take 時值為 0 才進 Blocked——3 次事件 3 次處理，一次都不漏。三次 take 的回傳值依序是 3、2、1（回傳減 1 之前的值），可以拿來偵測「積壓了多少事件」。選項 B 是 `pdTRUE` 的行為；選項 C 錯在通知值長在 vWorkerTask 自己的 TCB 裡，**別的 Task 根本不可能代領**；選項 D 錯在通知值是正常的 32 位元計數器，最大到 4294967295，等於 3 完全合法。"
+    },
+    {
+      "q": "在 UART 的 ISR 裡寫 xTaskNotifyGive(xUartTaskHandle);（一般版，不是 FromISR 版），會發生什麼事？",
+      "options": [
+        "完全正常，FromISR 版只是名字不同的別名，行為一模一樣",
+        "編譯直接失敗，編譯器會認出 ISR 環境並擋下這種寫法",
+        "通知值會溢位變成負數，計數從此不準",
+        "可能觸發 configASSERT 或 HardFault"
+      ],
+      "answer": 3,
+      "explain": "FreeRTOS 的鐵律：**ISR 裡只能用 `FromISR` 結尾的 API**。一般版 `xTaskNotifyGive()` 內部使用的臨界區保護方式和喚醒流程是為 Task 環境設計的，在 ISR 裡執行可能破壞中斷狀態、在不允許的時機要求切換，輕則資料錯亂、重則 configASSERT 停住或直接 HardFault。正確寫法是 `vTaskNotifyGiveFromISR(handle, &xHigherPriorityTaskWoken)` 加結尾的 `portYIELD_FROM_ISR(xHigherPriorityTaskWoken)`。選項 A 錯：FromISR 版是不同的實作，不做會阻塞的事、用 ISR 安全的臨界區；選項 B 錯：C 編譯器不知道哪段程式碼是 ISR，這種錯誤**編譯期抓不到**，只會在執行期爆炸，這正是它可怕的地方；選項 C 錯：通知值是無號的 uint32_t，不存在負數。"
+    },
+    {
+      "q": "ISR 裡正確呼叫了 vTaskNotifyGiveFromISR()，但忘了在結尾呼叫 portYIELD_FROM_ISR()。系統 tick 是 1000Hz，被喚醒的高優先權 Task 最慢多久後才會開始執行？",
+      "options": [
+        "永遠不會執行：少了 YIELD，這次通知等於白發了",
+        "最慢約 1ms 後：要等下一次 tick 中斷才切換",
+        "0ms，離開 ISR 的瞬間一定會切換",
+        "10ms 後，因為 FreeRTOS 每 10 個 tick 才排程一次"
+      ],
+      "answer": 1,
+      "explain": "`vTaskNotifyGiveFromISR()` 只負責把 Task 從 Blocked 移到 Ready，**「立刻切換」這件事要靠 `portYIELD_FROM_ISR()` 觸發**；忘了它，切換就要等到下一次 tick 中斷（1000Hz = 每 1ms 一次）Scheduler 跑排程時才發生，所以最慢延遲約 1ms。對 115200 baud 的 UART 來說，1ms 內可能又進來約 11 個 byte，即時性直接掉一個數量級。選項 A 錯：通知沒有白發，Task 已在 Ready 清單裡，只是晚點跑；選項 C 描述的是「有」呼叫 portYIELD_FROM_ISR 且 xHigherPriorityTaskWoken 為 pdTRUE 的行為；選項 D 錯：預設搶佔式排程下每個 tick 都會檢查，沒有「每 10 個 tick」這種規則。",
+      "explainDiagram": "有 YIELD：ISR 結束 ──→ 立刻切到 vUartTask（微秒級）\n沒 YIELD：ISR 結束 ─→ 回到原 Task ─(最慢 1ms)─→\n          下一次 tick 中斷 ─→ 才切到 vUartTask"
+    },
+    {
+      "q": "下列哪一種場景「不適合」用 Task Notification？",
+      "options": [
+        "UART ISR 通知固定那一個解析 Task",
+        "3 個 Worker Task 等同一個通知，誰有空誰接單",
+        "取代 Binary Semaphore，讓某個 Task 等按鍵事件",
+        "用 eSetBits 讓單一 Task 同時接收 WiFi 與 Sensor 兩種完成事件"
+      ],
+      "answer": 1,
+      "explain": "通知值長在「**某一個特定 Task**」的 TCB 裡，發通知時必須指定那個 Task 的 handle——所以 Notification 天生只能一對一，**不可能讓 3 個 Worker 等同一個通知**；「誰有空誰接單」的工作池模式該用一個 Queue，3 個 Worker 同時 `xQueueReceive()`，FreeRTOS 會把工作交給等最久／優先權最高的那個。選項 A 是 Notification 的招牌用法（ISR 快閃、Task 慢工）。選項 C 正是官方推薦的輕量 Binary Semaphore 替代方案，省 80 bytes 又快 45%。選項 D 也合法，因為接收方仍然只有「單一」一個 Task，多個發送方各自 OR 上不同位元完全沒問題（多對一可以，一對多不行）。"
+    },
+    {
+      "q": "xTaskNotify(handle, 500, eSetValueWithOverwrite) 的行為，等同於對哪種物件做哪個操作？",
+      "options": [
+        "對長度 1 的 Queue 做 xQueueOverwrite()",
+        "對 Counting Semaphore 做 give：計數 +500",
+        "對 Event Group 設定第 500 號位元",
+        "對 Mutex 做 take，逾時 500ms"
+      ],
+      "answer": 0,
+      "explain": "`eSetValueWithOverwrite` 就是「通知值 = 傳入值」，不管對方讀走了沒都硬蓋——這正是長度 1 的 Queue 配 `xQueueOverwrite()` 的語意，適合「只在乎最新值」的場景，例如溫度顯示：舊的 27 度被新的 28 度蓋掉完全合理。想要「對方沒讀走就別蓋」的版本是 `eSetValueWithoutOverwrite`，它會回傳 pdFAIL 告訴你送不進去。選項 B 描述的是 `eIncrement`（而且是 +1 不是 +500，500 在這裡是「值」不是次數）；選項 C 描述的是 `eSetBits`（而且通知值只有 32 個位元，沒有第 500 號）；選項 D 完全無關，Mutex 的 take 是 `xSemaphoreTake()`，Notification 家族沒有這種用法。"
+    },
+    {
+      "q": "看以下程式碼：vMainTask 醒來後，ulEvents 的值是多少？",
+      "code": "/* vMainTask 還在忙，尚未呼叫 xTaskNotifyWait */\nxTaskNotify(xMainHandle, 0x01, eSetBits); /* WiFi 好了 */\nxTaskNotify(xMainHandle, 0x02, eSetBits); /* Sensor 好了 */\n\n/* 稍後 vMainTask 執行： */\nuint32_t ulEvents;\nxTaskNotifyWait(0x00, 0xFFFFFFFF, &ulEvents,\n                portMAX_DELAY);",
+      "options": [
+        "0x02：第二次通知把第一次蓋掉了",
+        "0x00：xTaskNotifyWait 進入時就把值清掉了",
+        "0x03：eSetBits 用 OR 累積，兩個事件都保留",
+        "0x01：先到先贏，第二次通知被丟棄"
+      ],
+      "answer": 2,
+      "explain": "`eSetBits` 的動作是「通知值 |= 傳入值」：第一次後通知值 = 0x01，第二次 OR 上 0x02 變成 **0x03**，兩個事件像 Event Group 一樣同時保留，這正是它適合「多種事件旗標」的原因。醒來後 `ulEvents` 讀到 0x03，接著因為第二個參數是 0xFFFFFFFF，通知值在離開時被全部清零，準備收下一批事件。選項 A 描述的是 `eSetValueWithOverwrite` 的行為；選項 D 描述的是 `eSetValueWithoutOverwrite`（第二筆會拿到 pdFAIL）；選項 B 搞混了兩個參數——第一個參數 0x00 代表「**進入時**什麼都不清」，清零發生在讀值「之後」的離開階段，所以讀到的值不受影響。"
+    },
+    {
+      "q": "關於 Task Notification 傳資料的能力，下列敘述何者正確？",
+      "options": [
+        "預設可以排隊最多 10 筆資料，緩衝行為跟 Queue 一樣",
+        "一次只能攜帶 1 個 32 位元值，不能排隊多筆",
+        "一次可以攜帶最大 64 bytes 的完整結構體",
+        "完全不能攜帶任何資料，只能表示「發生了」"
+      ],
+      "answer": 1,
+      "explain": "每個 Task 的 TCB 裡只有**一個** `uint32_t` 通知值，所以一次通知最多帶 4 bytes；接收方還沒讀走時再發第二筆，要嘛被蓋掉（Overwrite）、要嘛送不進去（WithoutOverwrite 回 pdFAIL），**沒有任何排隊緩衝**。需要傳 64 bytes 的結構體或緩衝 10 筆量測資料時，就是 Queue 登場的時刻——它會把每筆資料完整複製進自己的儲存區排隊。選項 A、C 都高估了它；選項 D 又低估了——32 位元可以塞感測值、事件位元圖、甚至一個指標（傳指標時要小心：指到的資料在對方讀取前不能消失或被改掉）。"
+    },
+    {
+      "q": "看以下程式碼，執行後最可能發生什麼事？",
+      "code": "TaskHandle_t xWorkerHandle;   /* 全域變數 */\n\nvoid vButtonTask(void *pv)\n{\n    for (;;) {\n        xTaskNotifyGive(xWorkerHandle);\n        vTaskDelay(pdMS_TO_TICKS(100));\n    }\n}\n\nint main(void)\n{\n    /* 最後一個參數傳 NULL，沒有把 handle 存起來！ */\n    xTaskCreate(vWorkerTask, \"W\", 128, NULL, 2, NULL);\n    xTaskCreate(vButtonTask, \"B\", 128, NULL, 1, NULL);\n    vTaskStartScheduler();\n}",
+      "options": [
+        "FreeRTOS 會自動找到名字叫 \"W\" 的 Task 送達通知",
+        "程式正常運作，因為 handle 對接收方來說是選填參數",
+        "通知會廣播給系統中所有的 Task，由誰收到算誰的",
+        "xWorkerHandle 是 NULL，觸發 configASSERT 或當機"
+      ],
+      "answer": 3,
+      "explain": "全域變數 `xWorkerHandle` 沒被指定過值（C 語言全域變數自動初始化為 0，即 NULL），而 `xTaskCreate` 的最後一個參數傳了 NULL、放棄把新 Task 的 handle 存出來——結果 `xTaskNotifyGive(NULL)` 拿 NULL 當目標，FreeRTOS 內部的 `configASSERT(xTaskToNotify)` 會直接失敗停住；若專案沒開 configASSERT，就是對 NULL 附近的記憶體亂寫，遲早 HardFault。正確寫法是 `xTaskCreate(vWorkerTask, \"W\", 128, NULL, 2, &xWorkerHandle);`。選項 A 錯：名字只是給人看的除錯字串，通知的定址**只認 handle**（雖然有 `xTaskGetHandle()` 能用名字查，但它很慢且這段程式碼根本沒呼叫）；選項 B 錯：對「發送方」來說 handle 是必要的鑰匙，沒有它就拍不到任何人的肩膀；選項 C 錯：Notification 天生一對一，不存在廣播。"
+    },
+    {
+      "q": "面試題：你的產品有一個 ISR 每次收到感測器資料就要叫醒同一個處理 Task，RAM 只剩 200 bytes，也要求最低延遲。下列哪個選擇與理由最正確？",
+      "options": [
+        "用 Queue：因為只有 Queue 能在 ISR 裡使用",
+        "用 Binary Semaphore：因為 Notification 不能在 ISR 裡發送",
+        "用 Task Notification：0 bytes Heap、快 45%、一對一全符合",
+        "用 Event Group：因為它是四種工具中最快的"
+      ],
+      "answer": 2,
+      "explain": "這題就是 Notification 的教科書場景：**接收方固定是那一個 Task（一對一）**、只需要「事件發生」的信號、RAM 吃緊（Binary Semaphore 要約 80 bytes，Notification 要 0）、又要最低延遲（快約 45%），四個條件全中；ISR 裡用 `vTaskNotifyGiveFromISR()` 加 `portYIELD_FROM_ISR()` 即可。選項 A 的理由錯誤：Queue、Semaphore、Notification 都有 FromISR 版本可在 ISR 使用，Queue 反而是四者中負擔較重的。選項 B 的理由是錯的：`vTaskNotifyGiveFromISR()` 就是專門給 ISR 用的發送 API，「不能在 ISR 發送」根本不成立。選項 D 錯兩次：Event Group 不是最快的，而且它的 FromISR 版還要繞經 Timer Daemon Task 轉手，延遲更不可控。"
+    }
+  ]
+}

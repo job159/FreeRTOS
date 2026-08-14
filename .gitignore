@@ -1,0 +1,29 @@
+# === 作業系統產生的檔案 ===
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# === 編輯器 / IDE ===
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# === Node.js（build.js 使用 Node 執行）===
+node_modules/
+npm-debug.log*
+package-lock.json
+
+# === Claude Code 個人設定（不該進版控）===
+.claude/settings.local.json
+
+# === 暫存與備份檔 ===
+*.log
+*.tmp
+*.bak
+*~
+
+# index.html 是由 build/build.js 產生的。
+# 若要部署到 GitHub Pages 需要 commit 它，所以預設不忽略；
+# 如果只想版控原始檔（build/ 內容），取消下面這行的註解：
+# /index.html

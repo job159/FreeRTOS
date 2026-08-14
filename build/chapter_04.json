@@ -1,0 +1,302 @@
+{
+  "id": "queue",
+  "num": 4,
+  "title": "Queue 篇：任務之間傳資料",
+  "subtitle": "用 FIFO 郵箱在任務之間安全傳資料：複製語意、timeout 三種等法、指標大陷阱與 ISR 專用 API",
+  "blocks": [
+    {
+      "type": "h3",
+      "text": "郵箱裡的信：為什麼任務之間需要 Queue？"
+    },
+    {
+      "type": "p",
+      "text": "前面章節看過：兩個任務直接讀寫同一個全域變數，會發生「寫到一半被搶佔」的 race condition。但更多時候，任務 A 根本不是想跟任務 B「共用」資料，而是想把一筆一筆的資料**交給** B——感測器任務量到溫度，交給顯示任務去畫；UART 中斷收到字元，交給解析任務去處理。FreeRTOS 為這種「單向交貨」準備了專門的工具：**Queue（佇列）**。"
+    },
+    {
+      "type": "analogy",
+      "title": "📬 類比：Queue 就是公寓門口的郵箱",
+      "text": "想像公寓門口掛著一排郵箱，總共 10 個格子，每個格子一樣大、剛好塞得下一封標準信封。郵差（sender 任務）把信**依序**塞進格子；住戶（receiver 任務）來拿信時，一定是**先塞進去的信先被拿走**——這就是 FIFO（First In, First Out，先進先出）。三個重點：(1) 格子數量在裝郵箱那天就固定了，10 格就是 10 格；(2) 每格大小固定，塞不下包裹；(3) 10 格全滿時郵差只能站在旁邊等（Blocked），或是掉頭就走（timeout = 0）。"
+    },
+    {
+      "type": "h3",
+      "text": "建立一個 Queue：xQueueCreate()"
+    },
+    {
+      "type": "code",
+      "variant": "neutral",
+      "title": "🔧 一般示範：建立一個放 10 個 int32_t 的 Queue",
+      "code": "#include \"FreeRTOS.h\"\n#include \"queue.h\"\n#include <stdio.h>\n\nQueueHandle_t xNumQueue;   // Queue 的「把手」（handle）\n\nvoid app_init(void)\n{\n    // 參數 1：10 個格子（uxQueueLength）\n    // 參數 2：每格 sizeof(int32_t) = 4 bytes（uxItemSize）\n    xNumQueue = xQueueCreate(10, sizeof(int32_t));\n\n    if (xNumQueue == NULL) {\n        // Heap 不夠了！（需要 40 bytes 資料區 + 管理結構）\n        printf(\"Queue 建立失敗！\\n\");\n        for (;;);   // 停在這裡，方便除錯\n    }\n}"
+    },
+    {
+      "type": "p",
+      "text": "`xQueueCreate(10, sizeof(int32_t))` 會向 FreeRTOS 的 Heap 要兩塊東西：**資料儲存區** 10 格 × 4 bytes = **40 bytes**，加上一個 **Queue_t 管理結構**（在 32 位元 MCU 上約 80 bytes），裡面放著讀寫指標、目前存了幾筆的計數器、以及「誰在等這個 Queue」的等待清單。回傳的 `QueueHandle_t` 就像郵箱的鑰匙——之後所有操作都要憑這把鑰匙。Heap 不夠時會回傳 `NULL`，所以**一定要檢查**。"
+    },
+    {
+      "type": "diagram",
+      "title": "xQueueCreate(10, sizeof(int32_t)) 之後的 Heap 配置",
+      "text": "高位址 0x20020000\n  ┌──────────────────────┐\n  │  （尚未使用的 Heap）   │\n  ├──────────────────────┤\n  │ 資料儲存區 40 bytes    │ ← 10 格 × 4 bytes\n  │ [0][1][2] ... [9]    │\n  ├──────────────────────┤\n  │ Queue_t 管理結構      │ ← 約 80 bytes：\n  │  讀指標 / 寫指標       │    讀寫位置、計數器、\n  │  計數器 / 等待清單     │    等待中的任務清單\n  ├──────────────────────┤ ← handle = 0x20000200\n  │  （已使用的 Heap）     │\n  └──────────────────────┘\n低位址 0x20000000"
+    },
+    {
+      "type": "h3",
+      "text": "完整範例：sender 每 1000ms 送一個數字"
+    },
+    {
+      "type": "code",
+      "variant": "good",
+      "title": "✅ 正確：sender / receiver 完整程式",
+      "code": "#include \"FreeRTOS.h\"\n#include \"task.h\"\n#include \"queue.h\"\n#include <stdio.h>\n\nQueueHandle_t xNumQueue;\n\nvoid sender_task(void *pvParameters)\n{\n    int32_t count = 100;\n    for (;;) {\n        // 把 count 的 4 bytes「複製」進 Queue，最多等 100ms\n        if (xQueueSend(xNumQueue, &count,\n                       pdMS_TO_TICKS(100)) == pdPASS) {\n            printf(\"送出 %ld\\n\", (long)count);\n        } else {\n            // 等了 100ms 還是滿的 → errQUEUE_FULL\n            printf(\"Queue 滿了，這筆丟失！\\n\");\n        }\n        count++;   // 已經複製進去了，改它完全沒關係\n        vTaskDelay(pdMS_TO_TICKS(1000));  // 每 1000ms 送一次\n    }\n}\n\nvoid receiver_task(void *pvParameters)\n{\n    int32_t received;\n    for (;;) {\n        // portMAX_DELAY：無限等待，直到 Queue 有資料\n        if (xQueueReceive(xNumQueue, &received,\n                          portMAX_DELAY) == pdPASS) {\n            printf(\"收到 %ld\\n\", (long)received);\n        }\n    }\n}\n\nint main(void)\n{\n    xNumQueue = xQueueCreate(10, sizeof(int32_t));\n    if (xNumQueue == NULL) { for (;;); }\n\n    // receiver 優先權 2 > sender 優先權 1（故意的！）\n    xTaskCreate(sender_task,   \"SEND\", 128, NULL, 1, NULL);\n    xTaskCreate(receiver_task, \"RECV\", 128, NULL, 2, NULL);\n\n    vTaskStartScheduler();\n    for (;;);   // 正常情況永遠不會執行到這裡\n}"
+    },
+    {
+      "type": "timeline",
+      "title": "兩個任務的狀態變化（receiver 優先權 2 > sender 優先權 1）",
+      "rows": [
+        { "t": "0ms", "event": "receiver（優先權 2）先跑 Running：呼叫 xQueueReceive()，Queue 是空的 → 進入 Blocked" },
+        { "t": "0ms", "event": "sender（優先權 1）接手 Running：xQueueSend() 把 100 複製 4 bytes 進 Queue" },
+        { "t": "0ms", "event": "Queue 有資料了！receiver 從 Blocked → Ready；優先權 2 > 1，立刻搶佔變 Running，印出「收到 100」" },
+        { "t": "0ms", "event": "receiver 再呼叫 xQueueReceive() → Queue 又空了 → Blocked；sender 回到 Running，呼叫 vTaskDelay(1000ms) → Blocked" },
+        { "t": "0~1000ms", "event": "兩個任務都 Blocked，Idle Task 在 Running（CPU 幾乎閒置，可以省電）" },
+        { "t": "1000ms", "event": "tick 中斷叫醒 sender：Blocked → Ready → Running，送出 101" },
+        { "t": "1000ms", "event": "receiver 又被資料喚醒並搶佔：印出「收到 101」→ 再度 Blocked。之後每 1000ms 重複一次這個循環" }
+      ]
+    },
+    {
+      "type": "p",
+      "text": "注意這個漂亮的節奏：receiver 優先權比較高，卻**幾乎不佔 CPU**——因為它 99% 的時間都在 Blocked 等信。資料一到，它瞬間醒來、處理、又睡回去。這就是 RTOS「事件驅動」的精髓：不是不停輪詢問「有信嗎？有信嗎？」，而是「有信時郵差直接按你家門鈴」。"
+    },
+    {
+      "type": "h3",
+      "text": "timeout 參數：要等多久？三種寫法"
+    },
+    {
+      "type": "compare",
+      "title": "xQueueSend / xQueueReceive 的第三個參數",
+      "headers": ["timeout 寫法", "意義", "Queue 滿（send）／空（receive）時的行為"],
+      "rows": [
+        ["0", "完全不等待", "立刻返回失敗（send 回傳 errQUEUE_FULL），任務不會進入 Blocked"],
+        ["pdMS_TO_TICKS(1000)", "最多等 1000ms", "先進入 Blocked；1000ms 內等到空位／資料就回傳 pdPASS，逾時就返回失敗"],
+        ["portMAX_DELAY", "無限等待", "一直 Blocked 到成功為止（需 INCLUDE_vTaskSuspend 設為 1），實務上不會因逾時失敗"]
+      ]
+    },
+    {
+      "type": "warn",
+      "title": "⚠️ 常見陷阱：不檢查回傳值",
+      "text": "`xQueueSend()` 回傳 `pdPASS` 表示成功、`errQUEUE_FULL` 表示失敗。如果你用 timeout = 0 又不檢查回傳值，Queue 滿的時候資料就會**默默消失**——沒有錯誤訊息、沒有 crash，只是收端偶爾少了幾筆資料，這種 bug 可以讓你找三天。鐵則：每一次 send / receive 都要檢查回傳值，至少也要記一筆錯誤計數器。"
+    },
+    {
+      "type": "h3",
+      "text": "Queue 是「複製」語意：送出去的是副本"
+    },
+    {
+      "type": "p",
+      "text": "`xQueueSend(xNumQueue, &count, ...)` 傳入的是 `count` 的位址，但 FreeRTOS 做的事是：**照著這個位址，把 4 bytes 的內容原封不動複製進 Queue 的格子裡**。就像影印一份文件投進郵箱——正本還在你手上，之後你在正本上亂塗（`count++`）也不會影響郵箱裡那份影本。所以範例裡送完就 `count++` 是完全安全的。同理，`xQueueReceive` 是把格子裡的內容**複製到**你給的變數，格子隨即清空。"
+    },
+    {
+      "type": "tip",
+      "title": "💡 記住",
+      "text": "「複製語意」= 送出的那一瞬間就拍了快照。send 返回之後，原變數要改、要回收、要消失都沒關係——Queue 裡已經有一份完整的副本了。但注意：複製的是「你送進去的那幾個 bytes」。如果那幾個 bytes 本身是一個指標，被複製的就只有指標，不是指標指向的東西！"
+    },
+    {
+      "type": "h3",
+      "text": "大陷阱：把區域變數的指標送進 Queue"
+    },
+    {
+      "type": "p",
+      "text": "struct 比較大的時候，有人會想「複製整個 struct 太慢了，我送**指標**就好」。這個想法本身沒錯，但配上**區域變數**就是災難：Queue 忠實地複製了指標那 4 bytes，可是指標指向的是 sender 函式的 **Stack**。函式一返回，那塊 Stack 就被回收、被下一個函式呼叫覆寫——receiver 拿到的是一根指向垃圾的**懸空指標（dangling pointer）**。"
+    },
+    {
+      "type": "code",
+      "variant": "bad",
+      "title": "❌ 錯誤：送出指向區域變數的指標",
+      "code": "typedef struct {\n    int32_t temp;   // 溫度\n    int32_t humi;   // 濕度\n} SensorData_t;\n\n// Queue 每格只存一個「指標」= 4 bytes\nQueueHandle_t xPtrQueue;  // xQueueCreate(5, sizeof(SensorData_t *))\n\nvoid read_sensor(void)\n{\n    SensorData_t data;        // 區域變數，活在 Stack 上！\n    data.temp = 25;\n    data.humi = 60;\n\n    SensorData_t *p = &data;  // p = 0x20001F60（Stack 位址）\n    xQueueSend(xPtrQueue, &p, 0);  // 只複製了指標值 4 bytes\n}   // ← 函式返回，data 的 Stack 空間立刻被回收\n\n// receiver 稍後拿到 0x20001F60 去讀 temp、humi，\n// 那塊記憶體早被別的函式呼叫蓋掉 → 讀到垃圾！"
+    },
+    {
+      "type": "diagram",
+      "title": "懸空指標：Stack 被回收前後",
+      "text": "【函式返回前】read_sensor 的 Stack：\n0x20001F60 ┌──────────────┐\n           │ temp = 25    │ ← p 指向這裡\n0x20001F64 │ humi = 60    │\n           └──────────────┘\nQueue 格子存的：0x20001F60（只有指標值 4 bytes）\n\n【函式返回後】同一塊 Stack 被回收重用：\n0x20001F60 ┌──────────────┐\n           │ ??? 被別的   │ ← receiver 照著指標\n0x20001F64 │ 函式呼叫蓋掉 │    來讀，只讀到垃圾\n           └──────────────┘\n最可怕的是：有時剛好還沒被蓋掉，測試都過，\n出貨後才隨機出錯！"
+    },
+    {
+      "type": "code",
+      "variant": "good",
+      "title": "✅ 正確：直接把整個 struct 複製進 Queue",
+      "code": "typedef struct {\n    int32_t temp;\n    int32_t humi;\n} SensorData_t;\n\n// Queue 每格就是一整個 struct = 8 bytes，存「內容」\nQueueHandle_t xDataQueue;  // xQueueCreate(5, sizeof(SensorData_t))\n\nvoid read_sensor(void)\n{\n    SensorData_t data;        // 還是區域變數，沒關係！\n    data.temp = 25;\n    data.humi = 60;\n\n    // 整個 struct 的 8 bytes 都被「複製」進 Queue\n    xQueueSend(xDataQueue, &data, pdMS_TO_TICKS(100));\n}   // ← 函式返回、Stack 回收都無所謂：Queue 有完整副本"
+    },
+    {
+      "type": "warn",
+      "title": "⚠️ 常見陷阱：那什麼時候「可以」傳指標？",
+      "text": "struct 真的很大（例如 512 bytes 的影像緩衝區）不想複製時，可以傳指標，但指標必須指向**壽命夠長**的記憶體：(1) `pvPortMalloc()` 配置的動態記憶體，約定好由 receiver 用完負責 `vPortFree()`；(2) 靜態或全域的緩衝區（要小心不能在 receiver 讀完前重複使用）。口訣：**指標進了 Queue，記憶體的所有權就跟著移交**——sender 送出後就不准再碰、更不准讓它消失。"
+    },
+    {
+      "type": "h3",
+      "text": "在中斷（ISR）裡送資料：xQueueSendFromISR()"
+    },
+    {
+      "type": "p",
+      "text": "最經典的用法：UART 每收到一個字元就觸發一次中斷，ISR 把字元丟進 Queue，解析任務再慢慢處理。但 ISR 是「插播」，不是任務——它沒有自己的 TCB、不能被排進 Blocked 狀態。所以 FreeRTOS 規定：**在 ISR 裡只能用結尾是 `FromISR` 的 API**。"
+    },
+    {
+      "type": "code",
+      "variant": "bad",
+      "title": "❌ 錯誤：在 ISR 裡呼叫普通版 xQueueSend()",
+      "code": "// UART 每收到 1 個字元就進來一次\nvoid USART1_IRQHandler(void)\n{\n    uint8_t ch = (uint8_t)(USART1->DR);\n\n    // 錯！普通版在 Queue 滿時會嘗試把「目前任務」\n    // 移入 Blocked——但現在根本不在任務裡！\n    // FreeRTOS 多半會觸發 configASSERT() 直接停住整台機器，\n    // 就算斷言被關掉，也會破壞中斷狀態造成隨機死當\n    xQueueSend(xRxQueue, &ch, pdMS_TO_TICKS(100));\n}"
+    },
+    {
+      "type": "code",
+      "variant": "good",
+      "title": "✅ 正確：xQueueSendFromISR() + portYIELD_FROM_ISR()",
+      "code": "void USART1_IRQHandler(void)\n{\n    uint8_t ch = (uint8_t)(USART1->DR);\n    BaseType_t xHigherPriorityTaskWoken = pdFALSE;\n\n    // ISR 專用版：絕不等待，Queue 滿就立刻回 errQUEUE_FULL\n    xQueueSendFromISR(xRxQueue, &ch,\n                      &xHigherPriorityTaskWoken);\n\n    // 如果剛剛喚醒的任務優先權比「被中斷的任務」高，\n    // 中斷一結束就立刻 context switch 過去，\n    // 不用等下一個 tick（最多可省下 1ms 的反應時間）\n    portYIELD_FROM_ISR(xHigherPriorityTaskWoken);\n}"
+    },
+    {
+      "type": "tip",
+      "title": "💡 記住",
+      "text": "ISR 三口訣：(1) 在 ISR 裡一律用 `FromISR` 結尾的版本；(2) `FromISR` 版沒有 timeout 參數——ISR 天生不能等；(3) 最後一定要 `portYIELD_FROM_ISR(xHigherPriorityTaskWoken)`，否則就算喚醒了高優先權任務，也要多等最久 1 個 tick 才會切換過去。"
+    },
+    {
+      "type": "interview",
+      "q": "請說明 FreeRTOS 的 Queue 是什麼？任務之間為什麼要用它傳資料，而不是直接用全域變數？",
+      "a": "Queue 是 FreeRTOS 提供的 FIFO 佇列，用 xQueueCreate 指定格子數和每格大小，例如 10 格、每格 4 bytes 就佔 40 bytes 資料區。它採「複製語意」：xQueueSend 把資料複製進 Queue、xQueueReceive 再複製出來，所以送完原變數可以馬上改。相比全域變數，Queue 有三個關鍵優勢：第一，內部有臨界區保護，天生 thread-safe，不會有 race condition；第二，它是緩衝區，可以暫存多筆資料不互相覆蓋；第三，收端可以帶 timeout 進入 Blocked 等待，資料一到立刻被喚醒，不用輪詢燒 CPU。要注意兩個陷阱：傳指標時只有指標本身被複製，絕不能指向區域變數，否則函式返回後就是懸空指標；在 ISR 裡必須改用 xQueueSendFromISR 搭配 portYIELD_FROM_ISR，用普通版可能觸發 configASSERT 直接死當。"
+    }
+  ],
+  "questions": [
+    {
+      "q": "sender 任務依序把 10、20、30 三個數字送進同一個 Queue，receiver 任務接著呼叫三次 xQueueReceive()，會依序收到什麼？",
+      "options": [
+        "10、20、30",
+        "30、20、10",
+        "順序不一定，看排程器當時的心情",
+        "只會收到最後送的 30，前兩筆被覆蓋"
+      ],
+      "answer": 0,
+      "explain": "Queue 是 **FIFO**（First In, First Out）：就像郵箱，先投進去的信一定先被拿走，所以收到的順序就是送出的順序 10、20、30。選項 B 是 **Stack（LIFO）** 的行為，後進先出，跟 Queue 剛好相反。選項 C 錯：先進先出是 Queue 這個資料結構本身保證的，由讀寫指標維護，跟排程器怎麼切換任務完全無關。選項 D 錯：三筆資料各佔一格，一個 10 格的 Queue 放 3 筆綽綽有餘，只有用 `xQueueOverwrite()`（通常配長度 1 的 Queue）才會發生覆蓋。"
+    },
+    {
+      "q": "呼叫 xQueueCreate(10, sizeof(int32_t)) 之後，這個 Queue 的「資料儲存區」在 Heap 上佔用多少 bytes？",
+      "options": [
+        "4 bytes",
+        "10 bytes",
+        "40 bytes",
+        "400 bytes"
+      ],
+      "answer": 2,
+      "explain": "資料儲存區 = 格子數 × 每格大小 = 10 × sizeof(int32_t) = 10 × 4 = **40 bytes**。除了資料區之外，Heap 上還會多一個 `Queue_t` 管理結構（32 位元 MCU 上約 80 bytes），存讀寫指標、計數器和等待清單，所以整個 Queue 實際吃掉約 120 bytes 的 Heap。選項 A 只算了一格的大小、選項 B 只算了格子數，都漏了相乘；選項 D 是把 4 bytes 誤算成 40 bytes 的結果。這也提醒我們：如果 `configTOTAL_HEAP_SIZE` 設太小，`xQueueCreate` 會回傳 `NULL`，一定要檢查。",
+      "explainDiagram": "資料儲存區 40 bytes：\n[0][1][2][3][4][5][6][7][8][9]\n 每格 4 bytes（一個 int32_t）\n外加 Queue_t 管理結構 約 80 bytes"
+    },
+    {
+      "q": "Queue 已經放滿 10 筆資料時執行這段程式碼，會發生什麼事？",
+      "code": "int32_t v = 99;\n// 此時 Queue 已滿（10 格全部有資料）\nBaseType_t r = xQueueSend(xNumQueue, &v, 0);",
+      "options": [
+        "任務進入 Blocked，一直等到 Queue 出現空位才返回",
+        "立刻返回 pdPASS，Queue 裡最舊那筆資料被覆蓋掉",
+        "觸發 configASSERT()，系統停住",
+        "立刻返回 errQUEUE_FULL，v 沒有送進去"
+      ],
+      "answer": 3,
+      "explain": "timeout 參數是 **0**，意思是「完全不等待」：Queue 滿就立刻放棄，回傳 `errQUEUE_FULL`，資料一筆都不會進去，任務也不會進入 Blocked。選項 A 描述的是 timeout 大於 0 的行為，例如 `pdMS_TO_TICKS(1000)` 會先 Blocked 最多 1000ms 等空位。選項 B 描述的是 `xQueueOverwrite()` 的行為，那是專門給長度 1 的 Queue 當「最新值信箱」用的，一般 `xQueueSend` 絕不覆蓋舊資料。選項 C 是在 **ISR 裡誤用普通版 API** 才會發生的慘劇，在一般任務裡用 timeout = 0 完全合法。"
+    },
+    {
+      "q": "receiver 用 xQueueReceive(xQueue, &v, portMAX_DELAY) 等資料，而 Queue 一直是空的。這段期間 receiver 任務在做什麼？",
+      "options": [
+        "在 while 迴圈裡不停檢查 Queue，佔用 100% CPU",
+        "被排程器刪除，之後要重新 xTaskCreate 才能復活",
+        "處於 Blocked 狀態，完全不佔 CPU，直到有資料才被喚醒",
+        "每個 tick 醒來輪詢一次 Queue，沒資料再睡回去"
+      ],
+      "answer": 2,
+      "explain": "`portMAX_DELAY` 表示「無限等待」：排程器把 receiver 從 Ready 清單移到這個 Queue 的**等待清單**，任務進入 Blocked，一奈秒的 CPU 都不佔，CPU 完全讓給其他任務或 Idle Task。等到某任務呼叫 `xQueueSend()` 的那一瞬間，FreeRTOS 在 send 的內部就直接把 receiver 從 Blocked 改回 Ready——是**事件驅動**，不是輪詢。選項 A 是裸機 busy-waiting 的作法，正是 RTOS 要消滅的浪費；選項 B 錯，Blocked 不是刪除，任務的 TCB 和 Stack 都還在；選項 D 錯，Blocked 的任務不會每個 tick 醒來檢查，喚醒它的是 send 動作本身。注意：要使用 portMAX_DELAY 無限等待，`INCLUDE_vTaskSuspend` 必須設為 1。"
+    },
+    {
+      "q": "receiver 處理速度太慢、Queue 常常是滿的。這段 sender 程式碼有什麼問題？",
+      "code": "void log_task(void *pv)\n{\n    int32_t event = 7;\n    for (;;) {\n        xQueueSend(xLogQueue, &event, 0);  // 沒檢查回傳值\n        vTaskDelay(pdMS_TO_TICKS(10));\n    }\n}",
+      "options": [
+        "Queue 滿時資料被默默丟掉，而且程式完全不會發現",
+        "會立刻 crash，因為 Queue 滿了不能再 send",
+        "xQueueSend 會自動幫忙等到有空位，所以沒問題",
+        "Queue 會自動長大，容納更多資料"
+      ],
+      "answer": 0,
+      "explain": "timeout = 0 且**沒檢查回傳值**：Queue 滿時 `xQueueSend` 立刻回傳 `errQUEUE_FULL`，這筆 event 就默默消失了——不會 crash、不會有任何訊息，只是 receiver 那端偶爾少收幾筆，這種「無聲資料遺失」是最難查的 bug 之一。選項 B 錯：send 失敗只是回傳錯誤碼，不會 crash。選項 C 錯：只有 timeout 大於 0（例如 `pdMS_TO_TICKS(100)`）才會 Blocked 等待，0 就是不等。選項 D 錯：Queue 的格子數在 `xQueueCreate(10, ...)` 那一刻就固定是 10，永遠不會動態成長。正確作法至少要：`if (xQueueSend(...) != pdPASS) { dropCount++; }`，讓遺失變成看得見的數字。"
+    },
+    {
+      "q": "執行這段程式碼後，receiver 稍後從 Queue 收到的值是多少？",
+      "code": "int32_t count = 100;\nxQueueSend(xQueue, &count, portMAX_DELAY);\ncount = 999;   // 送完馬上改",
+      "options": [
+        "999，因為 count 已經被改掉了",
+        "100，因為 send 當下已複製了那 4 bytes",
+        "不一定，要看 receiver 是在 count = 999 之前還是之後收",
+        "0，因為 count 是區域變數，已經被回收了"
+      ],
+      "answer": 1,
+      "explain": "Queue 是**複製語意**：`xQueueSend` 在返回之前，就已經把 `count` 當下的值 100 那 4 bytes 複製進 Queue 的格子裡，像影印一份投進郵箱。之後 `count = 999` 改的是正本，郵箱裡的影本完全不受影響，所以 receiver 收到的一定是 **100**。選項 A 和 C 都誤以為 Queue 存的是「參照」——如果真是那樣，什麼時候收就會影響結果，但複製語意讓結果與時間點無關。選項 D 混淆了「傳值」和「傳指標」：這裡複製的是值本身，就算 `count` 所在的 Stack 之後被回收也毫無影響——會出事的是下一題那種「送指標」的寫法。"
+    },
+    {
+      "q": "receiver 之後透過 Queue 收到的指標去讀 temp 和 humi，會讀到什麼？",
+      "code": "typedef struct { int32_t temp; int32_t humi; } SensorData_t;\nQueueHandle_t xPtrQueue;  // 每格 sizeof(SensorData_t *)\n\nvoid read_sensor(void)\n{\n    SensorData_t data = { 25, 60 };  // Stack 上的區域變數\n    SensorData_t *p = &data;\n    xQueueSend(xPtrQueue, &p, 0);    // 送出「指標」\n}                                     // ← 函式返回，Stack 回收",
+      "options": [
+        "一定是 25 和 60，因為 Queue 會複製資料",
+        "不確定的垃圾值——指標指向的 Stack 空間已被回收重用",
+        "編譯器會報錯，這段程式碼根本編不過",
+        "FreeRTOS 會自動延長 data 的壽命直到 receiver 讀完"
+      ],
+      "answer": 1,
+      "explain": "Queue 確實有複製——但複製的只是**指標值那 4 bytes**（例如 0x20001F60），不是指標指向的 8 bytes 內容。`read_sensor` 一返回，`data` 所在的 Stack 空間就被回收，下一個函式呼叫會把同一塊位址拿去放自己的區域變數，receiver 再照著 0x20001F60 去讀，讀到的就是別人的垃圾——這叫**懸空指標（dangling pointer）**。選項 A 是最危險的答案，因為它「對了一半」：有複製，但複製錯了層。選項 C 錯：這段程式碼語法完全合法，編譯器一聲都不會吭。選項 D 錯：FreeRTOS 沒有垃圾回收機制，也不知道你的指標指向哪裡。這種 bug 最陰險之處：Stack 剛好還沒被覆寫時讀起來是對的，測試全過，出貨後才隨機出錯。",
+      "explainDiagram": "函式返回前         函式返回後\n0x20001F60         0x20001F60\n┌──────────┐       ┌──────────┐\n│ temp=25  │  →    │ ??? 垃圾 │← receiver\n│ humi=60  │       │ 被覆寫了 │   讀到這個\n└──────────┘       └──────────┘\nQueue 裡存的一直是：0x20001F60"
+    },
+    {
+      "q": "上一題的懸空指標問題，下列哪一種修法最簡單、最安全？",
+      "options": [
+        "把每格大小改成 sizeof(SensorData_t)，複製整個 struct",
+        "在 xQueueSend 之後加 vTaskDelay(100)，讓 receiver 有時間先收走",
+        "把指標先轉型成 uint32_t 整數再送進 Queue，避開指標型別的問題",
+        "把 timeout 從 0 改成 portMAX_DELAY"
+      ],
+      "answer": 0,
+      "explain": "把每格大小改成 `sizeof(SensorData_t)`（8 bytes），然後 `xQueueSend(xDataQueue, &data, ...)`，FreeRTOS 就會把**整個 struct 的內容**複製進 Queue——之後函式返回、Stack 回收都無所謂，因為 Queue 裡有完整副本。選項 B 錯得很典型：加延遲只是在賭 receiver 跑得夠快，而且函式返回後 Stack 照樣被回收，優先權配置一換就爆，這叫「靠運氣寫程式」。選項 C 錯：轉型只是改變編譯器看待那 4 bytes 的方式，指標指向已回收記憶體的本質完全沒變。選項 D 錯：timeout 管的是「等多久才放棄」，跟指標指到哪裡毫無關係。補充：如果 struct 真的很大（例如 512 bytes）不想複製，正解是讓指標指向 `pvPortMalloc()` 配置的記憶體並約定由 receiver 負責 `vPortFree()`，或指向靜態緩衝區。",
+      "explainCode": "// 正確版：Queue 存「內容」不存「指標」\nQueueHandle_t xDataQueue;\nxDataQueue = xQueueCreate(5, sizeof(SensorData_t));\n\nvoid read_sensor(void)\n{\n    SensorData_t data = { 25, 60 };\n    xQueueSend(xDataQueue, &data, pdMS_TO_TICKS(100));\n}   // struct 的 8 bytes 已完整複製進 Queue，安全！"
+    },
+    {
+      "q": "在按鈕中斷的 ISR 裡這樣寫，最可能的下場是什麼？",
+      "code": "void EXTI0_IRQHandler(void)   // 按鈕中斷\n{\n    uint32_t evt = 1;\n    xQueueSend(xEvtQueue, &evt, pdMS_TO_TICKS(100));  // ？\n}",
+      "options": [
+        "正常運作，只是比 FromISR 版本多一點呼叫負擔、慢一點",
+        "FreeRTOS 會自動把它退化成 timeout = 0 的行為，安全但可能丟資料",
+        "編譯失敗：編譯器知道這是 ISR，會擋下普通版 API",
+        "觸發 configASSERT() 或系統死當"
+      ],
+      "answer": 3,
+      "explain": "普通版 `xQueueSend` 在 Queue 滿的時候，會把「目前正在執行的任務」掛進等待清單並切到 Blocked——但 ISR 是硬體插播，**不是任務**，沒有 TCB 可掛、也不能被排程。FreeRTOS V10 的普通版 API 內建了 `configASSERT()` 檢查（例如中斷優先權檢查），在 ISR 裡呼叫通常直接停在斷言的無窮迴圈，整台機器看起來就是「死掉了」；就算把斷言關掉，普通版使用的臨界區保護方式在 ISR 環境會破壞中斷狀態，造成極難重現的隨機死當。選項 A 和 B 都低估了嚴重性——這不是效能問題，是正確性問題。選項 C 錯：對編譯器來說這只是一個普通的函式呼叫，語法完全合法，它不會救你。正解永遠是 `xQueueSendFromISR()`。"
+    },
+    {
+      "q": "xQueueSendFromISR() 的第三個參數 xHigherPriorityTaskWoken，搭配結尾的 portYIELD_FROM_ISR()，是在做什麼？",
+      "options": [
+        "在 Queue 滿的時候啟動備援緩衝，防止資料遺失",
+        "讓 ISR 也可以 Blocked 等待 Queue 有空位",
+        "讓被喚醒的高優先權任務在中斷結束時立刻接手",
+        "把這個 ISR 在 NVIC 裡的硬體中斷優先權暫時調高"
+      ],
+      "answer": 2,
+      "explain": "`xQueueSendFromISR` 送資料時如果喚醒了一個優先權比「被中斷的那個任務」更高的任務，它會把 `xHigherPriorityTaskWoken` 設成 `pdTRUE`；接著 `portYIELD_FROM_ISR(pdTRUE)` 讓中斷返回的當下就直接做 context switch，高優先權任務立刻開跑。少了這一步，就得等到下一個 tick 中斷（tick rate 1000Hz 時最久 **1ms**）排程器才會發現該換人——對「UART 資料要即時處理」這種場景，1ms 可能就掉資料了。選項 A 錯：資料會不會遺失取決於 Queue 有沒有空位，這個參數管不到。選項 B 錯：FromISR 版本連 timeout 參數都沒有，ISR 天生就不允許等待。選項 D 錯：硬體中斷優先權是 NVIC 暫存器設定的，跟這個機制完全是兩回事。"
+    },
+    {
+      "q": "receiver（優先權 3）正因為 Queue 是空的而 Blocked；此時 sender（優先權 1）呼叫 xQueueSend() 成功送入一筆資料。下一瞬間會發生什麼事？",
+      "options": [
+        "sender 繼續執行，receiver 要等下一個 tick 中斷才會醒來",
+        "receiver 立刻 Blocked → Ready，並因優先權較高馬上搶佔 CPU 開始執行",
+        "receiver 變成 Ready，但要等 sender 自己呼叫 vTaskDelay 讓出 CPU",
+        "兩個任務進入 time slicing，輪流各執行一個 tick"
+      ],
+      "answer": 1,
+      "explain": "`xQueueSend` 的內部會檢查這個 Queue 的等待清單，發現 receiver 在等，就把它從 Blocked 移回 Ready，並立刻比較優先權：3 > 1，排程器**當場**觸發 context switch——sender 的 `xQueueSend` 都還沒返回到下一行，CPU 已經在跑 receiver 了；等 receiver 處理完再度 Blocked，sender 才從 `xQueueSend` 之後那一行繼續。選項 A 描述的是「喚醒但不檢查搶佔」的系統，FreeRTOS 不是這樣。選項 C 是**合作式（cooperative）排程**的行為，FreeRTOS 預設是搶佔式（`configUSE_PREEMPTION = 1`），高優先權任務 Ready 的瞬間就搶。選項 D 錯：time slicing 只發生在**相同**優先權的任務之間，3 和 1 不同優先權，永遠是高的先跑。",
+      "explainDiagram": "t=X    sender Running：xQueueSend() 寫入資料\nt=X    發現 receiver 在等 → Blocked→Ready\nt=X    比優先權：3 > 1 → 立刻 context switch\nt=X    receiver Running（sender 被搶佔，Ready）\nt=X+   receiver 處理完再 Blocked\nt=X+   sender 從 xQueueSend 的下一行繼續 Running"
+    },
+    {
+      "q": "面試題：為什麼不直接用「一個全域變數 + 一個 flag」在任務間傳資料，而要用 Queue？",
+      "options": [
+        "因為每個任務都要留一份全域變數的副本，比 Queue 更耗記憶體",
+        "因為每個任務有獨立的記憶體空間，全域變數不能跨任務共用",
+        "Queue 有臨界區保護、能緩衝多筆、收端可 Blocked 等待",
+        "因為 Queue 經過核心最佳化，存取速度比直接讀寫全域變數快"
+      ],
+      "answer": 2,
+      "explain": "標準答案有三個關鍵點。**(1) 原子性**：`xQueueSend` / `xQueueReceive` 內部用臨界區保護整個複製過程，不會發生「寫到一半被搶佔、收端讀到半新半舊資料」的 race condition；全域變數毫無保護。**(2) 緩衝能力**：10 格的 Queue 可以暫存 10 筆資料，sender 短時間爆量也不會互相覆蓋；全域變數只有 1 份，第 2 筆一寫入第 1 筆就沒了。**(3) 事件驅動**：receiver 可以帶 timeout 進入 Blocked，資料到達的瞬間被喚醒；全域變數加 flag 只能在迴圈裡不停輪詢，白白燒掉 CPU。選項 A 錯：4 bytes 的全域變數確實比約 120 bytes 的 Queue 省記憶體，但那不是選擇的重點。選項 B 錯：全域變數本來就能共用，問題在於共用得**不安全**。選項 D 錯：Queue 因為要複製資料又要進出臨界區，其實比直接讀寫變數**慢**——我們選它是為了正確性，不是速度。"
+    }
+  ]
+}
